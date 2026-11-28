@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Paw Private Wardrobe (Two-Person)
 // @namespace    https://bondageprojects.com/
-// @version      0.3.11-beta
+// @version      0.3.12-beta
 // @description  Private outfits with pose selection, unrestricted catalog and native-style editing.
 // @match        https://*.bondageprojects.elementfx.com/R*
 // @match        https://*.bondageprojects.com/R*
@@ -14,7 +14,7 @@
 // ==/UserScript==
 
 /*
- * Paw Private Wardrobe, beta 0.3.11
+ * Paw Private Wardrobe, beta 0.3.12
  * Both participants install this userscript. Both must be in the same chatroom.
  * Default state is VIEWING. Editing requires deliberately opening the studio.
  * A studio draft NEVER shadows incoming saved partner looks in the chatroom.
@@ -27,7 +27,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.3.11-beta';
+  const VERSION = '0.3.12-beta';
   const MARKER = 'PWRD1:';
   const MAX_ITEMS = 240;
   const HIDE_ITEM = '@private-remove';
@@ -145,7 +145,10 @@
   };
   // Performance: counters are cumulative until the page reloads.
   const perf = {catalogBuilds:0, pairScans:0, studioPaints:0, studioBuilds:0,
-    cancelledComposites:0, diffPasses:0, roomRedraws:0, animatedRefreshThrottles:0};
+    cancelledComposites:0, diffPasses:0, roomRedraws:0, animatedRefreshThrottles:0, queuedRoomBuilds:0, roomBuildJobs:0, staleRoomJobs:0, nativeReplicaReloadsBlocked:0, skippedStudioPaints:0, pairCacheHits:0, nativeBuildMs:0, nativeBuildMaxMs:0, nativeBuildCalls:0, diffMs:0, diffMaxMs:0, geometryCacheHits:0, geometryCacheBuilds:0, failedRoomBuilds:0};
+  const ANIMATED_INTERVAL=250, ROOM_BUILD_GAP=50;
+  let pairMemo=null, roomWork=false;
+  const roomJobs=new Map();let roomJobTimer=null;
   let frameDepth=0, framePair=undefined, replicaLoadDepth=0;
   const me = () => (typeof Player !== 'undefined' && Player && Number.isInteger(Player.MemberNumber) ? Player : null);
   const member = c => (c && Number.isInteger(c.MemberNumber) ? c.MemberNumber : 0);
@@ -174,7 +177,8 @@
     spread:'Spread', allFours:'AllFours', hogtied:'Hogtied',
   });
   const BC_LOWER_POSE_SET = new Set([...Object.values(BC_LOWER_POSES),'Stand']);
-  const normalizePrivatePose = value => POSE_OPTIONS.some(([id])=>id===value) ? value : 'original';
+  const poseIds=new Set(POSE_OPTIONS.map(x=>x[0]));
+  const normalizePrivatePose = value => poseIds.has(value) ? value : 'original';
   function applyPrivatePose(replica, source, requested) {
     const mode=normalizePrivatePose(requested);
     if(mode==='original')return;
@@ -226,7 +230,7 @@
     const name=String(requested||'auto');
     if(name==='auto')return 'auto';
     if(name.length>70)return 'auto';
-    return groupAssets(groupByName(c,'BodyUpper')).find(a=>a.Name===name)?.Name || 'auto';
+    return assetByName(c,groupByName(c,'BodyUpper'),name)?.Name || 'auto';
   }
   function privateBraChest(character) {
     const partner=currentPartner();
@@ -254,7 +258,7 @@
     return false;
   };
   const related = (a, b) => !!(a && b && member(a) && member(b) && (isOwnerOf(a, b) || isOwnerOf(b, a)));
-  const partners = () => occupants().filter(c => member(c) !== member(me()) && related(me(), c));
+  const partners = () => {const own=me(),id=member(own);return occupants().filter(c=>member(c)!==id&&related(own,c));};
   const eligible = (id) => {
     const c = findChar(id); return !!(c && related(me(), c) && inRoom());
   };
@@ -755,7 +759,7 @@
       if (category === 'Item') return !recordGroups.has(g);
       if (category !== 'Appearance') return true;
       return !assetByName(c,groupByName(c,g),x.Asset.Name) && !recordGroups.has(g);
-    });
+    }).map(item=>{if(!item||typeof item!=='object')return item;return {...item,Color:Array.isArray(item.Color)?item.Color.slice():item.Color,Property:item.Property?(()=>{try{return cloneJson(item.Property);}catch(_){return {...item.Property};}})():undefined};});
     const oldByGroup=new Map((c.Appearance||[]).filter(x=>x?.Asset?.Group).map(x=>[x.Asset.Group.Name,x]));
     for (const record of records) {
       if (record.asset === HIDE_ITEM) continue;
@@ -823,15 +827,22 @@
   };
   function roomPair(){
     if(frameDepth && framePair!==undefined)return framePair;
-    const own=me(),partner=app.enabled&&inRoom()?currentPartner():null;
-    const pair=partner?{own,partner,pid:member(partner),mine:member(own)}:null;
+    if(!app.enabled || !inRoom() || (!roomWork&&!app.cuddle)){if(frameDepth)framePair=null;return null;}
+    const own=me(),roster=ChatRoomCharacter,now=performance.now();
+    let pair;
+    if(pairMemo&&pairMemo.own===own&&pairMemo.roster===roster&&pairMemo.size===roster.length&&pairMemo.selected===app.selected&&now-pairMemo.at<250&&(!pairMemo.pair||roster.includes(pairMemo.pair.partner))){
+      pair=pairMemo.pair;perf.pairCacheHits++;
+    }else{
+      const partner=currentPartner();pair=partner?{own,partner,pid:member(partner),mine:member(own)}:null;
+      pairMemo={own,roster,size:roster.length,selected:app.selected,at:now,pair};
+    }
     if(frameDepth)framePair=pair;
     return pair;
   }
   function effectiveProfile(c,pair=roomPair()){
     if(!app.enabled || !c || !pair || !inRoom())return null;
     const subject=member(c),{mine,pid}=pair;
-    if(subject!==mine && subject!==pid)return null;
+    if((subject!==mine && subject!==pid)||(subject===mine&&c!==pair.own&&!ChatRoomCharacter.includes(c))||(subject===pid&&c!==pair.partner))return null;
     const peer=app.peers.get(pid);
     if(peer && (!peer.enabled || (subject===pid && !peer.accept)))return null;
     const k=key(pid,subject);
@@ -840,11 +851,38 @@
     return entry?.look?entry:null;
   }
   function effectiveLook(c){return effectiveProfile(c)?.look||null;}
+  function updateRoomWork(){roomWork=Object.values(app.profiles).some(x=>Array.isArray(x?.look))||Object.values(app.remote).some(x=>Array.isArray(x?.look));}
+  function clearRoomJobs(){roomJobs.clear();if(roomJobTimer!==null){clearTimeout(roomJobTimer);roomJobTimer=null;}}
+  function scheduleRoomJob(){
+    if(roomJobTimer!==null||!roomJobs.size)return;
+    roomJobTimer=setTimeout(()=>{
+      roomJobTimer=null;
+      if(!roomJobs.size)return;
+      const [c,job]=roomJobs.entries().next().value;roomJobs.delete(c);
+      const pair=roomPair();
+      if(job.generation===app.generation && pair && job.partner===pair.pid && effectiveProfile(c,pair)===job.profile && related(pair.own,pair.partner)){
+        perf.roomBuildJobs++;
+        const profile=job.profile;
+        if(app.clones.get(c)?.profile!==profile)app.clones.delete(c);
+        try{getRenderClone(c,profile.look,app.clones,requestRoomRedraw,profile.fit,profile.braChest,profile.pose);
+          const record=app.clones.get(c);if(record)record.profile=profile;else app.clones.set(c,{profile,generation:app.generation,partner:app.selected,failed:true,pending:false,clone:null});
+        }catch(err){app.diagnostics.lastError='Queued room build: '+String(err);app.clones.set(c,{profile,generation:app.generation,partner:app.selected,failed:true,pending:false,clone:null});}
+        requestRoomRedraw();
+      }else perf.staleRoomJobs++;
+      scheduleRoomJob();
+    },ROOM_BUILD_GAP);
+  }
   function roomClone(c,profile){
-    return getRenderClone(c,profile.look,app.clones,requestRoomRedraw,profile.fit,profile.braChest,profile.pose);
+    const record=app.clones.get(c);
+    const same=record&&record.profile===profile&&record.generation===app.generation&&record.partner===app.selected;
+    const expired=same&&record.dirty&&!record.pending&&!app.freezePrivateAnimations&&!record.tuned&&performance.now()-record.builtAt>=ANIMATED_INTERVAL;
+    if(same&&!expired){app.privateCloneCacheHits++;return record.pending?record.fallback:(record.clone||record.fallback||null);}
+    if(roomJobs.get(c)?.profile!==profile){roomJobs.set(c,{profile,generation:app.generation,partner:app.selected});perf.queuedRoomBuilds++;scheduleRoomJob();}
+    const previous=app.lastCompleteRoomFrames.get(c);
+    return previous?.partner===app.selected?previous.clone:null;
   }
   function invalidate() {
-    app.generation++;framePair=undefined;
+    app.generation++;framePair=undefined;pairMemo=null;clearRoomJobs();updateRoomWork();
     // Keep the last COMPOSITED frames as a temporary fallback while a new
     // frame renders. Clearing these caused resized gear to flash at 100%.
     app.clones = new WeakMap();
@@ -862,7 +900,7 @@
       perf.roomRedraws++;
       try {if(typeof AnimationRequestDraw==='function'){AnimationRequestDraw();return;}}catch(_){}
       try {if(typeof ChatRoomCharacterViewUpdate==='function')ChatRoomCharacterViewUpdate();}catch(_){}
-    },0);
+    },33);
   }
   function networkRoom() {
     if(!inRoom())return null;
@@ -925,7 +963,7 @@
   }
   function checkNetworkRoom() {
     const room=networkRoom();
-    if(room!==app.netRoom){if(app.cuddle && app.cuddle.room!==room)stopCuddle();cancelNetwork('');app.netRoom=room;app.netSession=Math.random().toString(36).slice(2);}
+    if(room!==app.netRoom){if(app.cuddle && app.cuddle.room!==room)stopCuddle();const previous=app.netRoom;cancelNetwork('');app.netRoom=room;app.netSession=Math.random().toString(36).slice(2);if(previous!==null){app.remote={};invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}else{pairMemo=null;framePair=undefined;}}
     return room;
   }
   function queuedParts(){return app.netQueue.reduce((n,j)=>n+j.total-j.index,0);}
@@ -1045,11 +1083,11 @@
     let p=app.packets.get(packetKey);
     if (!p) {
       if (app.packets.size > 24) app.packets.delete(app.packets.keys().next().value);
-      p={n,when:Date.now(),last:Date.now(),parts:new Array(n)};app.packets.set(packetKey,p);
+      p={n,when:Date.now(),last:Date.now(),parts:new Array(n),received:0};app.packets.set(packetKey,p);
     }
     if (p.n!==n) {app.packets.delete(packetKey);return true;}
-    p.last=Date.now();p.parts[i-1]=match[4];
-    if (p.parts.filter(Boolean).length === n) {
+    p.last=Date.now();if(!p.parts[i-1])p.received++;p.parts[i-1]=match[4];
+    if (p.received === n) {
       app.packets.delete(packetKey);
       try {
         const encoded=p.parts.join('');
@@ -1067,6 +1105,10 @@
       const session=typeof payload.session==='string'?payload.session.slice(0,64):null;
       const changedSession=!prior || prior.session!==session || (!prior.enabled && payload.enabled!==false);
       const changedPermissions=!!prior && !prior.accept && payload.accept!==false;
+      if(prior&&(prior.enabled!==(payload.enabled!==false)||prior.accept!==(payload.accept!==false))){
+        if(sender===app.selected){invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}
+        requestRoomRedraw();
+      }
       if(changedSession||changedPermissions)for(const subject of [member(me()),sender])app.netReplays.delete(key(sender,subject));
       app.peers.set(sender,{at:Date.now(),enabled:payload.enabled!==false,accept:payload.accept!==false,session,version:typeof payload.script==='string'?payload.script:'older beta'});
       // Respond only to an unknown peer, avoiding HELLO loops.
@@ -1081,7 +1123,7 @@
       delete app.remote[key(sender,member(me()))];
       delete app.remote[key(sender,sender)];
       app.peers.set(sender,{at:Date.now(),enabled:false,accept:false});
-      refreshView(); if(app.panel && app.panel.style.display!=='none')renderPanel();return;
+      if(sender===app.selected){refreshView();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}else updateRoomWork(); if(app.panel && app.panel.style.display!=='none')renderPanel();return;
     }
     if (payload.type==='STATE_ACK') {
       const sync=app.diagnostics.sync;
@@ -1129,7 +1171,9 @@
     sync.lastReceive={from:sender,subject,ts:stamp,at:Date.now(),type:payload.type};
     const oldPeer=app.peers.get(sender)||{enabled:true,accept:true};
     app.peers.set(sender,{...oldPeer,at:Date.now()}); // Don't silently override permission settings.
-    saveSettings();refreshView();
+    saveSettings();updateRoomWork();pairMemo=null;framePair=undefined;
+    const updatedSubject=findChar(subject);if(updatedSubject){app.clones.delete(updatedSubject);roomJobs.delete(updatedSubject);}
+    requestRoomRedraw();
     setStatus('Private appearance received and stored; checking room renderer.');
     ack('staged'); // Transfer succeeded; a real room draw is verified separately.
     if (app.studio?.remoteChanged) renderStudio();
@@ -1148,7 +1192,7 @@
     // Set before registerMod: even a partial startup must never register twice.
     app.registrationAttempted=true;
     try {
-      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.11'});
+      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.12'});
       app.mod.hookFunction('ChatRoomMessage', 15, (args,next) => {
         try { if (parseChunk(args[0])) return; } catch(err) {console.error('[Paw Private Wardrobe] Message error:',err);}
         return next(args);
@@ -1158,14 +1202,15 @@
       // The original BC refresh still runs, including room updates and native
       // item interactions. This only skips Paw's duplicate render.
       app.mod.hookFunction('CharacterLoadCanvas', 10, (args,next) => {
-        const result=next(args);
         const c=args[0];
+        // The display-only object already owns a rendered canvas. Native redraw
+        // flags may otherwise cause BC to rebuild it on every DrawCharacter.
+        if(c?.__PawPrivateDisplay){c.MustDraw=false;perf.nativeReplicaReloadsBlocked++;return;}
+        const result=next(args);
         if(c && !c.__PawPrivateReplica){
           const cached=app.clones.get(c);
           if(cached){
             if(app.freezePrivateAnimations || cached.tuned){app.frozenBaseRefreshes++;}
-            else if(cached.pending){cached.dirty=true;perf.animatedRefreshThrottles++;}
-            else if(performance.now()-cached.builtAt>=125)app.clones.delete(c);
             else {cached.dirty=true;perf.animatedRefreshThrottles++;}
           }
         }
@@ -1201,7 +1246,7 @@
           app.mod.hookFunction(name, 25, (args,next)=>{
             app.canvasHookCalls++;
             let prepared;
-            try {prepared=candidateCanvasReplacement(args);} catch(err) {
+            try {if(roomWork&&app.enabled&&!replicaLoadDepth)prepared=candidateCanvasReplacement(args);} catch(err) {
               app.diagnostics.lastError='Canvas fallback: '+String(err);
             }
             return next(prepared||args);
@@ -1225,7 +1270,7 @@
         let prepared=args;
         try {
           const C=args[0],subjectId=member(C);
-          if(app.enabled && !replicaLoadDepth && C && !C.__PawPrivateReplica && subjectId &&
+          if(app.enabled && (roomWork||app.cuddle) && !replicaLoadDepth && C && !C.__PawPrivateReplica && subjectId &&
               (subjectId===member(me()) || subjectId===app.selected)){
             if(isNativeInteractionOpen()||app.nativeDrawScope>0){app.nativeDrawSkips++;}
             else {
@@ -1236,7 +1281,7 @@
                 if(profile){
                   const clone=roomClone(C,profile);
                   if(clone?.Canvas){
-                    app.privateDrawCalls++;
+                    clone.MustDraw=false;app.privateDrawCalls++;
                     app.diagnostics.render='private replica used in late DrawCharacter hook';
                     prepared=[clone,...prepared.slice(1)];
                   }
@@ -1269,7 +1314,7 @@
     finally { app.nativeDrawScope--; }
   }
   function candidateCanvasReplacement(args) {
-    if(!app.enabled || replicaLoadDepth || !inRoom() || isNativeInteractionOpen())return null;
+    if(!roomWork || !app.enabled || replicaLoadDepth || isNativeInteractionOpen())return null;
     // Most drawing helpers receive a URL, not a canvas. Reject those without
     // touching the room roster. During ChatRoomRun reuse the frame's pair.
     let possible=false;
@@ -1277,15 +1322,15 @@
       const v=args[i];if(v && typeof v==='object' && typeof v.getContext==='function'){possible=true;break;}
     }
     if(!possible)return null;
-    const own=me(),pair=frameDepth?roomPair():null;
-    const partner=frameDepth?pair?.partner:(app.selected?findChar(app.selected):null);
+    const pair=roomPair();if(!pair)return null;
+    const own=pair.own,partner=pair.partner;
     for(let i=0;i<Math.min(args.length,10);i++){
       const source=args[i];
       if(!source || typeof source!=='object')continue;
       const c=own&&(source===own.Canvas||source===own.CanvasBlink)?own:
         partner&&(source===partner.Canvas||source===partner.CanvasBlink)?partner:null;
       if(!c)continue;
-      const profile=effectiveProfile(c,pair||roomPair());if(!profile)continue;
+      const profile=effectiveProfile(c,pair);if(!profile)continue;
       const clone=roomClone(c,profile);if(!clone?.Canvas)continue;
       const replacement=source===c.CanvasBlink&&!app.freezePrivateAnimations?(clone.CanvasBlink||clone.Canvas):clone.Canvas;
       if(!replacement||replacement===source)continue;
@@ -1308,7 +1353,7 @@
     const width=c.Canvas?.width||500,height=c.Canvas?.height||1000;
     const blank=document.createElement('canvas');blank.width=width;blank.height=height;
     clone.Canvas=blank;clone.CanvasBlink=blank;
-    clone.__PawPrivateReplica=true;
+    clone.__PawPrivateReplica=true;clone.__PawPrivateDisplay=true;clone.MustDraw=false;
     app.pendingRoomFrames.set(c,clone);
     return clone;
   }
@@ -1324,8 +1369,36 @@
     const display=Object.assign(Object.create(Object.getPrototypeOf(replica)),replica);
     display.Canvas=snapshot;
     display.CanvasBlink=snapshot; // don't flash unscaled art during blink
-    display.__PawPrivateReplica=true;
+    display.__PawPrivateReplica=true;display.__PawPrivateDisplay=true;display.MustDraw=false;
     return display;
+  }
+  function displayPrivateReplica(replica){
+    const display=Object.assign(Object.create(Object.getPrototypeOf(replica)),replica);
+    display.__PawPrivateReplica=true;display.__PawPrivateDisplay=true;display.MustDraw=false;
+    return display;
+  }
+  function geometrySignature(c,look,tuned,fit,braChest,pose){
+    if(!tuned.length)return null;
+    // Position/scale/rotation/opacity don't change the native layer extraction.
+    // Everything else that affects native art is part of the key.
+    const records=look.map(r=>{const {tune,...rest}=r;const layer=normalizeTune({priority:tune?.priority,layerOffsets:tune?.layerOffsets});return layer?{...rest,tune:layer}:rest;});
+    return JSON.stringify([fit,braChest,pose,c.Gender,c.AssetFamily,c.ActivePose,c.Pose,c.Canvas?.width,c.Canvas?.height,records,tuned.map(r=>r.group)]);
+  }
+  function paintGeometryRecipe(canvas,recipe,tuned){
+    const ctx=canvas.getContext('2d');if(!ctx)return false;
+    const byGroup=new Map(tuned.map(r=>[r.group,normalizeTune(r.tune)]));
+    ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(recipe.base,0,0);
+    for(const entry of recipe.overlays){
+      const t=byGroup.get(entry.group),b=entry.bounds;if(!t)return false;
+      ctx.save();ctx.globalAlpha=t.opacity/100;ctx.translate(b.x+b.w/2+t.x,b.y+b.h/2+t.y);
+      ctx.rotate(t.angle*Math.PI/180);ctx.scale((t.scaleX/100)*(t.mirrorX?-1:1),(t.scaleY/100)*(t.mirrorY?-1:1));
+      ctx.drawImage(entry.canvas,-b.w/2,-b.h/2);ctx.restore();
+    }
+    return true;
+  }
+  function invokeNativeBuild(replica){
+    replicaLoadDepth++;const started=performance.now();
+    try{return CharacterLoadCanvas(replica);}finally{replicaLoadDepth--;const ms=performance.now()-started;perf.nativeBuildCalls++;perf.nativeBuildMs+=ms;perf.nativeBuildMaxMs=Math.max(perf.nativeBuildMaxMs,ms);}
   }
   function getRenderClone(c,look,cache=app.clones,onReady=null,fit='auto',braChest='auto',pose='original',parentActive=null) {
     fit=normalizeFit(fit);
@@ -1334,17 +1407,32 @@
     const room=cache===app.clones,studio=cache===app.studioClones,st=app.studio;
     const drag=!!st&&cache===st.dragTempClones;
     const cached=cache.get(c);
-    const expired=room&&cached?.dirty&&!cached.pending&&!app.freezePrivateAnimations&&!cached.tuned&&performance.now()-cached.builtAt>=125;
+    const expired=room&&cached?.dirty&&!cached.pending&&!app.freezePrivateAnimations&&!cached.tuned&&performance.now()-cached.builtAt>=ANIMATED_INTERVAL;
     if (!expired && cached && cached.lookRef===look && cached.fit===fit && cached.braChest===braChest && cached.pose===pose && (!room||(cached.generation===app.generation&&cached.partner===app.selected))) {
       if(room)app.privateCloneCacheHits++;
       if(room && cached.pending && cached.fallback)app.pendingFrameReuses++;
       return cached.pending ? cached.fallback : (cached.clone||cached.fallback||null);
+    }
+    const tuned=look.filter(r=>r.tune && hasGeometryTune(r.tune) && adjustableRecord(c,r)).slice(0,5);
+    const signature=studio?geometrySignature(c,look,tuned,fit,braChest,pose):null;
+    const recipe=signature&&st?.geometryCache;
+    if(recipe&&recipe.signature===signature&&recipe.character===c&&recipe.appearance===c.Appearance&&recipe.registry===getRegistry()){
+      try{
+        const canvas=document.createElement('canvas');canvas.width=recipe.base.width;canvas.height=recipe.base.height;
+        if(paintGeometryRecipe(canvas,recipe,tuned)){
+          const display=displayPrivateReplica(recipe.template);display.Canvas=canvas;display.CanvasBlink=canvas;
+          cache.set(c,{lookRef:look,fit,braChest,pose,pending:false,clone:display,tuned:true,builtAt:performance.now()});
+          perf.geometryCacheHits++;return display;
+        }
+      }catch(err){app.diagnostics.lastError='Geometry cache: '+String(err);st.geometryCache=null;}
     }
     if(room)app.privateCloneBuilds++;else if(studio||drag)perf.studioBuilds++;
     const appearance=appearanceFor(c,look,fit,braChest);
     if(!appearance) {app.diagnostics.render='appearance data could not be normalized';return null;}
     const replica=Object.assign(Object.create(Object.getPrototypeOf(c)),c);
     replica.Appearance=appearance;
+    for(const name of ['Pose','ActivePose','Effect','Tints','DrawAppearance','DrawAppearanceLayers'])if(Array.isArray(c[name]))replica[name]=c[name].slice();
+    // Let the native builder initialize its own redraw state. Only display clones are frozen.
     if(shouldRenderFeminine(c,fit,appearance))replica.Gender='F';
     applyPrivatePose(replica,c,pose);
     replica.Canvas=document.createElement('canvas');
@@ -1356,34 +1444,34 @@
     replica.DrawAppearance=appearance;
     replica.__PawPrivateReplica=true;
     if(typeof CharacterLoadCanvas!=='function') {app.diagnostics.render='CharacterLoadCanvas is unavailable';return null;}
-    const tuned=look.filter(r=>r.tune && hasGeometryTune(r.tune) && adjustableRecord(c,r)).slice(0,5);
     const previous=room ? app.lastCompleteRoomFrames.get(c) : null;
     // A previous fully adjusted frame is preferable to the public unscaled
     // outfit while the replacement is being composed. A blank private canvas
     // prevents a 100%-size flash on the very first frame after joining.
-    const fallback=room && tuned.length ?
-      ((previous?.partner===app.selected && previous.clone) || pendingPrivateRoomClone(c)) : null;
+    const fallback=room ? ((previous?.partner===app.selected && previous.clone) || (tuned.length?pendingPrivateRoomClone(c):null)) : null;
     const record={lookRef:look,fit,braChest,pose,generation:app.generation,
       pending:true,clone:null,fallback,failed:false,partner:room?app.selected:0,tuned:!!tuned.length,builtAt:performance.now(),dirty:false};
     cache.set(c,record);
     const active=()=>cache.get(c)===record && (!parentActive||parentActive()) &&
-      (!room || (app.enabled && inRoom() && cache===app.clones && record.generation===app.generation && record.partner===app.selected)) &&
+      (!room || (app.enabled && inRoom() && cache===app.clones && record.generation===app.generation && record.partner===app.selected && effectiveProfile(c)?.look===look)) &&
       (!studio || (app.studio===st && cache===app.studioClones)) &&
       (!drag || (app.studio===st && cache===st.dragTempClones));
-    let synchronous=true;
+    let synchronous=true,nativeDeadline=null;
     const notify=()=>{if(onReady && !synchronous && active())onReady();};
     const finish=(composed=true)=>{
-      if(!active())return;
+      if(nativeDeadline!==null){clearTimeout(nativeDeadline);nativeDeadline=null;}
+      if(!active()||!record.pending)return;
       if(!composed){
         record.failed=true;
         record.pending=false;
         record.clone=null;
-        app.diagnostics.render='Item adjustments unavailable; retaining previous private frame';
+        if(room)perf.failedRoomBuilds++;
+        app.diagnostics.render='Private artwork unavailable; retaining previous private frame';
         notify();
         return;
       }
       try {
-        const finalClone=tuned.length ? immutablePrivateRoomClone(replica) : replica;
+        const finalClone=tuned.length ? immutablePrivateRoomClone(replica) : room?displayPrivateReplica(replica):replica;
         record.clone=finalClone;
         record.pending=false;
         if(room) {
@@ -1400,14 +1488,32 @@
       notify();
     };
     const afterLoad=()=>{
-      if(!active())return;
-      if(!tuned.length){finish();return;}
+      if(nativeDeadline!==null){clearTimeout(nativeDeadline);nativeDeadline=null;}
+      if(!active()||!record.pending)return;
+      if(!tuned.length){
+        if(!room||thumbnailCanvasReady(replica.Canvas)){finish();return;}
+        let tries=0;
+        const wait=()=>{
+          if(!active()||!record.pending)return;
+          if(thumbnailCanvasReady(replica.Canvas)){finish();return;}
+          if(++tries>=8){finish(false);return;}
+          if(tries===3){
+            // Some clients mark the original character, not detached replicas,
+            // when the requested sprites finish loading. Retry once, not per draw.
+            try{const retry=invokeNativeBuild(replica);if(retry&&typeof retry.then==='function')Promise.resolve(retry).catch(()=>{});}catch(_){}
+          }
+          setTimeout(wait,160);
+        };
+        setTimeout(wait,160);return;
+      }
       let tries=0;
       const awaitSource=()=>{
         if(!active())return;
         if(thumbnailCanvasReady(replica.Canvas)){
-          try{applyPrivateItemTuning(c,replica,look,tuned,fit,braChest,pose,(composed)=>{
-            if(active())finish(composed);
+          try{applyPrivateItemTuning(c,replica,look,tuned,fit,braChest,pose,(composed,recipe)=>{
+            if(!active())return;
+            if(composed&&studio&&signature&&recipe){st.geometryCache={...recipe,signature,character:c,appearance:c.Appearance,registry:getRegistry(),template:replica};perf.geometryCacheBuilds++;}
+            finish(composed);
           },active);}catch(err){app.diagnostics.lastError='Item tuning: '+String(err);finish(false);}
           return;
         }
@@ -1417,11 +1523,10 @@
       setTimeout(awaitSource,90);
     };
     try {
-      let result;
-      replicaLoadDepth++;
-      try{result=CharacterLoadCanvas(replica);}finally{replicaLoadDepth--;}
+      const result=invokeNativeBuild(replica);
 
       if(result && typeof result.then==='function'){
+        nativeDeadline=setTimeout(()=>{nativeDeadline=null;if(active()&&record.pending){app.diagnostics.lastError='Native character build timed out; use Refresh frozen character now to retry.';finish(false);}},6000);
         Promise.resolve(result).then(afterLoad).catch(e=>{
           app.diagnostics.lastError='Asynchronous canvas failed: '+String(e);
           if(active())finish(false);
@@ -1429,7 +1534,7 @@
       } else afterLoad();
       synchronous=false;
       if(tuned.length)return fallback;
-      return record.pending?replica:(record.clone||replica);
+      return record.pending?(room?fallback:replica):(record.clone||replica);
     }catch(err){
       record.pending=false;
       record.failed=true;
@@ -1464,26 +1569,10 @@
           onDone(false);return;
         }
         let applied=false;
-        try {
-          const ctx=replica.Canvas.getContext('2d');
-          if(ctx){
-            ctx.clearRect(0,0,width,height);
-            rawCtx.putImageData(target,0,0);
-            ctx.drawImage(raw,0,0);
-            for(const entry of overlays){
-              const t=entry.tune,b=entry.bounds;
-              ctx.save();
-              ctx.globalAlpha=t.opacity/100;
-              ctx.translate(b.x+b.w/2+t.x,b.y+b.h/2+t.y);
-              ctx.rotate(t.angle*Math.PI/180);
-              ctx.scale((t.scaleX/100)*(t.mirrorX?-1:1),(t.scaleY/100)*(t.mirrorY?-1:1));
-              ctx.drawImage(entry.canvas,-b.w/2,-b.h/2);
-              ctx.restore();
-            }
-            applied=true;
-          }
-        }catch(e){app.diagnostics.lastError='Item compositor: '+String(e);}
-        onDone(applied);return;
+        const recipe={base:raw,overlays};
+        try {rawCtx.putImageData(target,0,0);applied=paintGeometryRecipe(replica.Canvas,recipe,tuned);}
+        catch(e){app.diagnostics.lastError='Item compositor: '+String(e);}
+        onDone(applied,applied?recipe:null);return;
       }
       const item=work[nextIndex++],t=normalizeTune(item.tune);
       if(!t){next();return;}
@@ -1513,7 +1602,7 @@
             const reference=baseCtx.getImageData(0,0,width,height).data;
             const src=originals.data;
             const px=target.data;const out=layerData.data;out.fill(0);
-            perf.diffPasses++;
+            perf.diffPasses++;const diffStart=performance.now();
             let minX=width,minY=height,maxX=-1,maxY=-1;
             // Diff tolerance avoids spreading negligible antialiasing noise.
             for(let n=0;n<src.length;n+=4){
@@ -1521,16 +1610,18 @@
               const ad=Math.abs(src[n+3]-reference[n+3]);
               if(delta<48 && ad<15)continue;
               const id=n/4,x=id%width,y=Math.floor(id/width);
-              minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);
-              for(let k=0;k<4;k++){out[n+k]=src[n+k];px[n+k]=reference[n+k];}
+              if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;
+              out[n]=src[n];out[n+1]=src[n+1];out[n+2]=src[n+2];out[n+3]=src[n+3];
+              px[n]=reference[n];px[n+1]=reference[n+1];px[n+2]=reference[n+2];px[n+3]=reference[n+3];
             }
+            const diffTime=performance.now()-diffStart;perf.diffMs+=diffTime;perf.diffMaxMs=Math.max(perf.diffMaxMs,diffTime);
             if(maxX<minX||maxY<minY){advance();return;}
             // Keep the unedited base for subsequent groups; write the final
             // replacement onto the raw reference after extracting this layer.
             const bounds={x:minX,y:minY,w:maxX-minX+1,h:maxY-minY+1};
             const cropped=document.createElement('canvas');cropped.width=bounds.w;cropped.height=bounds.h;
             cropped.getContext('2d').putImageData(layerData,-bounds.x,-bounds.y,bounds.x,bounds.y,bounds.w,bounds.h);
-            overlays.push({canvas:cropped,bounds,tune:t});
+            overlays.push({canvas:cropped,bounds,group:item.group});
           } catch(e) {app.diagnostics.lastError='Item diff: '+String(e);}
           advance();return;
         }
@@ -1797,7 +1888,7 @@
     checkbox(panel,'Freeze BC animation frames in my private view (faster)',app.freezePrivateAnimations,v=>{
       app.freezePrivateAnimations=v;saveSettings();refreshView();renderPanel();
     });
-    append(panel,node('p','While your private view is active, glowing effects, blinking and other game-driven appearance frames stay on the last saved private render. When unfrozen, private animation rebuilds are limited to roughly 8 per second. BC continues running normally; this does not block messages, permissions or public appearance changes.','pwr-help'));
+    append(panel,node('p','While your private view is active, glowing effects, blinking and other game-driven appearance frames stay on the last saved private render. When unfrozen, private animation rebuilds are limited to roughly 4 per second. BC continues running normally; this does not block messages, permissions or public appearance changes.','pwr-help'));
     append(panel,button('Refresh frozen character now',()=>{
       refreshView();setStatus('Private character snapshot refreshed.');
     },'pwr-secondary'));
@@ -1985,6 +2076,7 @@
     if(!app.studio||app.studioPaintFrame!=null)return;
     app.studioPaintFrame=requestAnimationFrame(()=>{app.studioPaintFrame=null;paintStudioCanvas();});
   }
+  const paintedStudio=new WeakMap();
   function paintStudioCanvas() {
     const st=app.studio;if(!st||!app.studioPanel||app.studioPanel.style.display==='none')return;
     const scene=app.studioPanel.querySelector('.pwr-scene');
@@ -2003,6 +2095,9 @@
         source=clone?.Canvas;
       }
       if(!source)return; // Avoid displaying a stale drawing while private artwork loads.
+      const record=app.studioClones.get(c),oldPaint=paintedStudio.get(canvas);
+      if(!st.comparePublic&&record?.tuned&&!record.pending&&oldPaint?.source===source&&oldPaint.size===app.previewSize&&oldPaint.dpr===globalThis.devicePixelRatio){perf.skippedStudioPaints++;return;}
+      paintedStudio.set(canvas,{source,size:app.previewSize,dpr:globalThis.devicePixelRatio});
       // FIXED character silhouette size in CSS pixels, independent of the
       // editor size. A smaller preview is scrollable instead of cropping.
       const b=visibleStudioBounds(source);
@@ -2469,12 +2564,13 @@
   }
   function heartbeat() {
     if(!app.ready)return;
+    if(member(me())&&member(me())!==app.lastAccount){closeStudio();cancelNetwork('');loadSettings();invalidate();}
     checkNetworkRoom();
     if(app.cuddle)cuddleActive();
     for(const id of app.peers.keys())if(!eligible(id)){app.peers.delete(id);app.lastSent.delete(id);for(const subject of [member(me()),id])app.netReplays.delete(key(id,subject));}
     // Do not deserialize the full wardrobe every heartbeat; it can undo draft UI state.
     const ps=partners();
-    const chosen=currentPartner();
+    const chosen=currentPartner();pairMemo=null;
     for(const c of ps) if(app.enabled)sendHello(member(c));
     if(chosen && app.panel && app.panel.style.display!=='none') {
       // Avoid forcibly re-rendering text inputs while user is editing.
@@ -2486,7 +2582,7 @@
   function init() {
     if(app.ready || app.initFatal)return;
     if(!me())return;
-    loadSettings();
+    loadSettings();updateRoomWork();
     if(!addHooks()) {app.status=app.initFatal?'Startup aborted: previous ModSDK registration or hook failure. Disable other versions and refresh.':'Waiting for BC ModSDK';return;}
     app.ready=true;app.status='Ready (beta)';installUI();heartbeat();
     document.addEventListener('keydown',event=>{
@@ -2501,7 +2597,13 @@
     // Window resize only changes CSS layout; fixed-size character pixels remain cached.
     globalThis.PawPrivateWardrobe = Object.freeze({
       version:VERSION,
-      performanceStatus(){return {version:VERSION,animatedCloneMinIntervalMs:125,...perf,privateCloneBuilds:app.privateCloneBuilds,privateCloneCacheHits:app.privateCloneCacheHits,canvasHookCalls:app.canvasHookCalls,privateCanvasCalls:app.privateCanvasCalls,freezePrivateAnimations:app.freezePrivateAnimations,lastError:app.diagnostics.lastError};},
+      performanceStatus(){return {version:VERSION,animatedCloneMinIntervalMs:ANIMATED_INTERVAL,roomBuildGapMs:ROOM_BUILD_GAP,pendingRoomJobs:roomJobs.size,roomWork,...perf,privateCloneBuilds:app.privateCloneBuilds,privateCloneCacheHits:app.privateCloneCacheHits,canvasHookCalls:app.canvasHookCalls,privateCanvasCalls:app.privateCanvasCalls,freezePrivateAnimations:app.freezePrivateAnimations,lastError:app.diagnostics.lastError};},
+      samplePerformance(seconds=10){
+        const duration=Math.max(1,Math.min(60,Number(seconds)||10))*1000;
+        const api=globalThis.PawPrivateWardrobe,start=api.performanceStatus(),began=performance.now();
+        return new Promise(resolve=>setTimeout(()=>{const end=api.performanceStatus(),elapsed=performance.now()-began,delta={};for(const key of Object.keys(end))if(typeof end[key]==='number'&&typeof start[key]==='number')delta[key]=end[key]-start[key];
+          resolve({version:VERSION,elapsedMs:Math.round(elapsed),timerDelayMs:Math.max(0,Math.round(elapsed-duration)),screen:typeof CurrentScreen!=='undefined'?CurrentScreen:'unknown',freezePrivateAnimations:app.freezePrivateAnimations,studioOpen:!!app.studio,delta,lastError:end.lastError});},duration));
+      },
       networkStatus(){return {version:VERSION,connectedToRoom:!!networkRoom(),queuedParts:queuedParts(),queuedTransfers:app.netQueue.length,sendGapMs:SEND_GAP_MS,...app.netStats,sync:cloneJson(app.diagnostics.sync),lastRenderError:app.diagnostics.lastError};},
       assetPreviewStatus(group,assetName){
         const c=app.studio?findChar(app.studio.subject):me();
@@ -2566,7 +2668,7 @@
         const checked=normalizeLook(c,look);
         return {version:VERSION,subject:sub,privateFit:app.studio?normalizeFit(app.studio.fit):privateFit(c),flatModeApplied:shouldUseFlatFeminine(c,app.studio?app.studio.fit:privateFit(c),appearanceFor(c,look,app.studio?app.studio.fit:privateFit(c))),flatBodyUpperAsset:smallestUpperBodyAsset(c,hasBraInAppearance(c?.Appearance))?.Name||null,publicItems:c?.Appearance?.length||0,appearanceGroups:assetGroups(c).filter(g=>g.Category==='Appearance').length,gearGroups:assetGroups(c).filter(g=>g.Category==='Item').length,catalogAssets:assetGroups(c).reduce((sum,g)=>sum+groupAssets(g).length,0),draftItems:look.length,validItems:checked.look?.length||0,skipped:checked.dropped,lastEditSkipped:app.diagnostics.lastEditSkipped,render:app.diagnostics.render,partnerDetected:!!p&&!!app.peers.get(member(p)),partnerVersion:app.peers.get(member(p))?.version||null,partnerAllowsEdits:app.peers.get(member(p))?.accept,hasCanvas:!!c?.Canvas,editing:!!app.studio,dirtyPreview:!!app.studio?.dirty,studioOverridesRoom:false,remoteChangedInStudio:!!app.studio?.remoteChanged,storedProfiles:Object.keys(app.profiles).filter(k=>k.startsWith(member(p)+':')).map(k=>({key:k,changed:app.profiles[k]?.changed,removed:!!app.profiles[k]?.removed,items:app.profiles[k]?.look?.length||0})),sync:cloneJson(app.diagnostics.sync),pendingPackets:app.packets.size,studioFit:app.studioFit?cloneJson(app.studioFit):null,previewSize:app.previewSize,studioLayout:app.studioLayout,privatePose:app.studio?normalizePrivatePose(app.studio.pose):(c?privatePose(c):'original'),freezePrivateAnimations:app.freezePrivateAnimations,privateCloneBuilds:app.privateCloneBuilds,privateCloneCacheHits:app.privateCloneCacheHits,frozenBaseRefreshes:app.frozenBaseRefreshes,pendingFrameReuses:app.pendingFrameReuses,atomicFrameSwaps:app.atomicFrameSwaps,launcherPosition:app.launcherPosition,thumbnailFocus:app.thumbnailFocus,savedOutfits:app.studio?savedOutfitsFor(app.studio).length:0,history:{undo:app.studio?.undo?.length||0,redo:app.studio?.redo?.length||0},favoriteCount:Object.keys(app.favorites).length,comparePublic:!!app.studio?.comparePublic,interactionGuard:isNativeInteractionOpen(),drawHook:{roomHookAvailable:app.roomDrawHookAvailable,roomHookSeen:app.roomDrawHookSeen,roomCalls:app.roomDrawCalls,privateCalls:app.privateDrawCalls,nativeSkips:app.nativeDrawSkips,canvasHookCalls:app.canvasHookCalls,privateCanvasCalls:app.privateCanvasCalls,canvasHookNames:app.canvasHookNames,nativeHookNames:app.nativeHookNames,nativeDrawScope:app.nativeDrawScope,renderReadyChecks:app.renderReadyChecks},savedLookActive:!!(c&&effectiveLook(c))};
       },
-      refresh(){registry=null;refreshView();if(app.studio){app.studioClones=new WeakMap();drawStudioCanvas();}},
+      refresh(){registry=null;refreshView();if(app.studio){app.studio.geometryCache=null;app.studioClones=new WeakMap();drawStudioCanvas();}},
       setFreezePrivateAnimations(enabled) {
         app.freezePrivateAnimations=!!enabled;saveSettings();refreshView();
         if(app.panel && app.panel.style.display!=='none')renderPanel();
