@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Paw Private Wardrobe (Two-Person)
 // @namespace    https://bondageprojects.com/
-// @version      0.3.12-beta
+// @version      0.3.13-beta
 // @description  Private outfits with pose selection, unrestricted catalog and native-style editing.
 // @match        https://*.bondageprojects.elementfx.com/R*
 // @match        https://*.bondageprojects.com/R*
@@ -14,20 +14,21 @@
 // ==/UserScript==
 
 /*
- * Paw Private Wardrobe, beta 0.3.12
+ * Paw Private Wardrobe, beta 0.3.13
  * Both participants install this userscript. Both must be in the same chatroom.
  * Default state is VIEWING. Editing requires deliberately opening the studio.
  * A studio draft NEVER shadows incoming saved partner looks in the chatroom.
  * It changes only local character drawings; NEVER calls appearance sync/update.
  * Private body-fit selections are saved and shared within the owner/sub pair.
  * All detected bras default to the smallest available female BodyUpper artwork.
- * The private styling panel supports basic item-level canvas transformations.
+ * Private item opacity and native drawing-layer order are supported.
+ * 0.3.13: Removed item resizing, position, rotation, mirroring and pair cuddle placement.
  * Not a secrecy system: BC's server and other client mods may inspect game packets.
  * Does not change rules, permissions, restraints, or official game appearance.
  */
 (() => {
   'use strict';
-  const VERSION = '0.3.12-beta';
+  const VERSION = '0.3.13-beta';
   const MARKER = 'PWRD1:';
   const MAX_ITEMS = 240;
   const HIDE_ITEM = '@private-remove';
@@ -75,7 +76,6 @@
 #pwr-studio .pwr-scene{position:relative;flex:1;min-height:0;overflow:auto;border:0;background:linear-gradient(110deg,#160f19b0,#28202bb5)}
 #pwr-studio .pwr-scene-inner{width:max-content;height:max-content;min-height:100%;min-width:100%;display:grid;place-items:center}
 #pwr-studio .pwr-scene canvas.pwr-character-canvas{display:block;position:relative;max-height:none;max-width:none;pointer-events:none;filter:drop-shadow(0 4px 10px #000b)}
-#pwr-studio .pwr-drag-catcher{position:absolute;inset:0;z-index:5;touch-action:none;cursor:move}
 #pwr-studio .pwr-preview-tools{flex:none;display:flex;gap:8px;padding:7px 10px;align-items:center;border-top:1px solid #501273;font-size:12px;flex-wrap:wrap}
 #pwr-studio .pwr-preview-tools select{max-width:145px}
 #pwr-studio .pwr-preview-tools select[aria-label="Private character pose"]{max-width:180px;min-width:130px}
@@ -137,8 +137,6 @@
     profiles: {}, outfits: {}, launcherPosition: null, favorites: {}, favoritesOnly: false, sections: {slots:true,styles:true,tuning:false,use:false,colors:false,outfits:false}, activeColorLayer: 0, studioDrawTicket: 0, remote: {}, studio: null, studioPanel: null, studioClones: new WeakMap(), studioResizeObserver: null, studioFit: null, studioLayout: 'bc', previewSize: 380, showBackgroundTools: false, background: 'violet', customBackground: '', sessionBackground: '', showThumbnails: true, thumbnailFocus: 'item', lastSent: new Map(), peers: new Map(),
     netQueue: [], netTimer: null, netLastSend: -Infinity, netRoom: null, netSession: Math.random().toString(36).slice(2), netReplays: new Map(), netStats: {partsSent:0, cancelled:0, duplicateStates:0, replaySuppressed:0, peakParts:0},
     packets: new Map(), clones: new WeakMap(), lastCompleteRoomFrames: new WeakMap(), pendingRoomFrames: new WeakMap(), generation: 1, privateCloneBuilds: 0, privateCloneCacheHits: 0, frozenBaseRefreshes: 0, pendingFrameReuses: 0, atomicFrameSwaps: 0,
-    cuddle: null, cuddlePositions: new Map(), cuddleFrame: 0,
-    cuddleRunHook: false, cuddleDraws: 0, cuddleLast: null,
     drawScope: 0, nativeDrawScope: 0, roomDrawHookAvailable: false, roomDrawHookSeen: false, roomDrawCalls: 0, privateDrawCalls: 0, nativeDrawSkips: 0, canvasHookCalls: 0, privateCanvasCalls: 0, canvasHookNames: [], nativeHookNames: [], renderReadyChecks: 0,
     editorSubject: 0, editorGroup: '', editorAsset: '', editorTab: 'Clothing', editorPage: 0, editorSearch: '', lastAccount: 0,
     diagnostics: {dropped:[], lastEditSkipped:[], render:'not yet attempted', lastError:'', sync:{stateSent:0,stateReceived:0,ackReceived:0,ackRejected:0,lastSend:null,lastReceive:null,lastAck:null,lastProblem:''}},
@@ -503,8 +501,8 @@
     if(selected.typeRecord)property.TypeRecord=JSON.parse(JSON.stringify(selected.typeRecord));
     return {...item,Property:property};
   }
-  const DEFAULT_TUNE=Object.freeze({opacity:100,x:0,y:0,angle:0,scaleX:100,scaleY:100,mirrorX:false,mirrorY:false,priority:0});
-  const tuneLimits={opacity:[0,100],x:[-180,180],y:[-250,250],angle:[-180,180],scaleX:[40,180],scaleY:[40,180],priority:[-100,100]};
+  const DEFAULT_TUNE=Object.freeze({opacity:100,priority:0});
+  const tuneLimits={opacity:[0,100],priority:[-100,100]};
   const clamp=(n,low,high)=>Math.max(low,Math.min(high,n));
   function normalizeTune(raw) {
     if(!raw || typeof raw!=='object' || Array.isArray(raw))return null;
@@ -514,8 +512,6 @@
       const n=Number(raw[field]);
       tune[field]=Number.isFinite(n)?Math.round(clamp(n,min,max)):DEFAULT_TUNE[field];
     }
-    tune.mirrorX=raw.mirrorX===true;
-    tune.mirrorY=raw.mirrorY===true;
     const offsets={};
     if(raw.layerOffsets && typeof raw.layerOffsets==='object' && !Array.isArray(raw.layerOffsets)) {
       for(const [name,value] of Object.entries(raw.layerOffsets).slice(0,64)) {
@@ -526,6 +522,18 @@
     if(Object.keys(offsets).length)tune.layerOffsets=offsets;
     return Object.keys(DEFAULT_TUNE).some(k=>tune[k]!==DEFAULT_TUNE[k]) || tune.layerOffsets ? tune : null;
   }
+  function stripLegacyItemGeometry(entry) {
+    if(!Array.isArray(entry?.look))return false;
+    let changed=false;
+    for(const item of entry.look){
+      if(!item || typeof item!=='object' || !item.tune)continue;
+      const clean=normalizeTune(item.tune);
+      if(JSON.stringify(item.tune)===JSON.stringify(clean))continue;
+      if(clean)item.tune=clean;else delete item.tune;
+      changed=true;
+    }
+    return changed;
+  }
   function adjustableRecord(c,record) {
     if(!record || record.asset===HIDE_ITEM)return false;
     const g=groupByName(c,record.group);
@@ -534,9 +542,9 @@
   }
   // The native engine accepts Property.OverridePriority as a numeric priority
   // or a map from layer names to absolute priorities (BC MR !3987).
-  function hasGeometryTune(raw) {
+  function hasOpacityTune(raw) {
     const t=normalizeTune(raw);
-    return !!t && Object.keys(DEFAULT_TUNE).some(k=>k!=='priority' && t[k]!==DEFAULT_TUNE[k]);
+    return !!t && t.opacity!==100;
   }
   function nativeLayerDefinitions(asset) {
     if(!asset)return [];
@@ -772,7 +780,7 @@
   const configKey = () => `pawPrivateWardrobe:v1:${member(me())}`;
   function loadSettings() {
     const id = member(me()); if (!id || id === app.lastAccount) return;
-    app.lastAccount = id;stopCuddle();
+    app.lastAccount = id;
     app.profiles = {}; app.outfits = {}; app.favorites = {}; app.remote = {}; app.peers.clear(); app.clones = new WeakMap(); app.lastCompleteRoomFrames=new WeakMap(); app.pendingRoomFrames=new WeakMap();
     app.diagnostics={dropped:[],lastEditSkipped:[],render:'not yet attempted',lastError:'',sync:{stateSent:0,stateReceived:0,ackReceived:0,ackRejected:0,lastSend:null,lastReceive:null,lastAck:null,lastProblem:''}};
     app.lastSent.clear(); app.packets.clear(); app.studio=null; app.studioClones=new WeakMap();
@@ -811,6 +819,10 @@
         app.showThumbnails = saved.previewModeV3 ? saved.showThumbnails !== false : true;
         app.thumbnailFocus = saved.thumbnailFocus === 'full' ? 'full' : 'item';
         app.customBackground = typeof saved.customBackground === 'string' && /^https:\/\//.test(saved.customBackground) ? saved.customBackground : '';
+        let migrated=false;
+        for(const entry of Object.values(app.profiles))if(stripLegacyItemGeometry(entry))migrated=true;
+        for(const list of Object.values(app.outfits))if(Array.isArray(list))for(const entry of list)if(stripLegacyItemGeometry(entry))migrated=true;
+        if(migrated)saveSettings();
       }
     } catch (err) { console.warn('[Paw Private Wardrobe] Could not load settings:', err); }
   }
@@ -827,7 +839,7 @@
   };
   function roomPair(){
     if(frameDepth && framePair!==undefined)return framePair;
-    if(!app.enabled || !inRoom() || (!roomWork&&!app.cuddle)){if(frameDepth)framePair=null;return null;}
+    if(!app.enabled || !inRoom() || !roomWork){if(frameDepth)framePair=null;return null;}
     const own=me(),roster=ChatRoomCharacter,now=performance.now();
     let pair;
     if(pairMemo&&pairMemo.own===own&&pairMemo.roster===roster&&pairMemo.size===roster.length&&pairMemo.selected===app.selected&&now-pairMemo.at<250&&(!pairMemo.pair||roster.includes(pairMemo.pair.partner))){
@@ -884,7 +896,7 @@
   function invalidate() {
     app.generation++;framePair=undefined;pairMemo=null;clearRoomJobs();updateRoomWork();
     // Keep the last COMPOSITED frames as a temporary fallback while a new
-    // frame renders. Clearing these caused resized gear to flash at 100%.
+    // frame renders. Clearing these caused opacity-adjusted gear to flash at full opacity.
     app.clones = new WeakMap();
   }
   function refreshView() {
@@ -915,55 +927,9 @@
     app.netQueue=[];app.packets.clear();app.netReplays.clear();app.lastSent.clear();app.peers.clear();
     if(reason)app.diagnostics.sync.lastProblem=reason;
   }
-  // A cuddle is a session-local pair arrangement, not a BC pose or an outfit packet.
-  // Coordinates are BC logical screen coordinates, not browser pixels.
-  function stopCuddle() {
-    app.cuddle=null;app.cuddlePositions.clear();app.cuddleLast=null;
-  }
-  function startCuddle(moving,side='left',distance=110,vertical=28) {
-    const p=currentPartner(),own=member(me()),pid=member(p),room=networkRoom();
-    moving=Number(moving);
-    if(!app.enabled || !room || !pid || ![own,pid].includes(moving) || !eligible(pid) || app.peers.get(pid)?.enabled===false)return false;
-    const clamp=(n,min,max,fallback)=>Number.isFinite(Number(n))?Math.max(min,Math.min(max,Number(n))):fallback;
-    app.cuddle={room,partner:pid,moving,anchor:moving===own?pid:own,
-      side:side==='right'?'right':'left',distance:clamp(distance,0,300,110),vertical:clamp(vertical,-150,150,28)};
-    app.cuddlePositions.clear();app.cuddleLast=null;requestRoomRedraw();return true;
-  }
-  function cuddleActive() {
-    const q=app.cuddle;
-    if(!q)return false;
-    if(!app.enabled || q.room!==networkRoom() || app.selected!==q.partner || !eligible(q.partner)){
-      stopCuddle();return false;
-    }
-    // A peer explicitly opting out also ends the local arrangement.
-    if(app.peers.get(q.partner)?.enabled===false){stopCuddle();return false;}
-    return true;
-  }
-  function cuddleDrawArgs(args) {
-    // Never change wardrobe, item dialog, or unscoped drawing coordinates.
-    // The supported path is an ordinary room character draw. No extra draw calls.
-    if(!app.cuddle || app.nativeDrawScope || !app.drawScope || !cuddleActive())return args;
-    const q=app.cuddle,c=args[0],id=member(c);
-    if(!c || c.__PawPrivateReplica || (id!==q.moving && id!==q.anchor))return args;
-    const [x,y,z]=args.slice(1,4);
-    if(![x,y,z].every(Number.isFinite)||z<=0||z>4)return args;
-    const now=Date.now();
-    app.cuddlePositions.set(id,{x,y,z,frame:app.cuddleFrame,at:now});
-    if(id!==q.moving)return args;
-    const a=app.cuddlePositions.get(q.anchor);
-    // If the other player is drawn later, use its previous frame position.
-    // Don't reuse offscreen/stale positions from a different room or page.
-    if(!a || now-a.at>1200 || (app.cuddleRunHook && app.cuddleFrame-a.frame>1))return args;
-    const result=args.slice();
-    // Match logical canvas centres and floor lines, preserving existing zoom.
-    result[1]=a.x+250*(a.z-z)+(q.side==='right'?1:-1)*q.distance*a.z;
-    result[2]=a.y+1000*(a.z-z)+q.vertical*a.z;
-    app.cuddleDraws++;app.cuddleLast={moving:id,anchor:q.anchor,x:result[1],y:result[2],zoom:z};
-    return result;
-  }
   function checkNetworkRoom() {
     const room=networkRoom();
-    if(room!==app.netRoom){if(app.cuddle && app.cuddle.room!==room)stopCuddle();const previous=app.netRoom;cancelNetwork('');app.netRoom=room;app.netSession=Math.random().toString(36).slice(2);if(previous!==null){app.remote={};invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}else{pairMemo=null;framePair=undefined;}}
+    if(room!==app.netRoom){const previous=app.netRoom;cancelNetwork('');app.netRoom=room;app.netSession=Math.random().toString(36).slice(2);if(previous!==null){app.remote={};invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}else{pairMemo=null;framePair=undefined;}}
     return room;
   }
   function queuedParts(){return app.netQueue.reduce((n,j)=>n+j.total-j.index,0);}
@@ -1192,7 +1158,7 @@
     // Set before registerMod: even a partial startup must never register twice.
     app.registrationAttempted=true;
     try {
-      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.12'});
+      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.13'});
       app.mod.hookFunction('ChatRoomMessage', 15, (args,next) => {
         try { if (parseChunk(args[0])) return; } catch(err) {console.error('[Paw Private Wardrobe] Message error:',err);}
         return next(args);
@@ -1259,24 +1225,21 @@
       try {
         if(typeof globalThis.ChatRoomRun==='function') {
           app.mod.hookFunction('ChatRoomRun', 1000, (args,next)=>{
-            app.cuddleFrame++;
             if(frameDepth++===0)framePair=undefined;
             try{return next(args);}finally{if(--frameDepth===0)framePair=undefined;}
           });
-          app.cuddleRunHook=true;
         }
       }catch(_){ /* room character scope still works without a frame counter */ }
       app.mod.hookFunction('DrawCharacter', -1000, (args,next) => {
         let prepared=args;
         try {
           const C=args[0],subjectId=member(C);
-          if(app.enabled && (roomWork||app.cuddle) && !replicaLoadDepth && C && !C.__PawPrivateReplica && subjectId &&
+          if(app.enabled && roomWork && !replicaLoadDepth && C && !C.__PawPrivateReplica && subjectId &&
               (subjectId===member(me()) || subjectId===app.selected)){
             if(isNativeInteractionOpen()||app.nativeDrawScope>0){app.nativeDrawSkips++;}
             else {
               const pair=roomPair();
               if(pair && (subjectId===pair.mine||subjectId===pair.pid)){
-                if(app.cuddle)prepared=cuddleDrawArgs(args);
                 const profile=effectiveProfile(C,pair);
                 if(profile){
                   const clone=roomClone(C,profile);
@@ -1343,7 +1306,7 @@
     const p=currentPartner();
     return !!p && (member(c)===member(me()) || member(c)===member(p));
   }
-  // The room must NEVER display a half-built transformed character.
+  // The room must NEVER display a half-built opacity-adjusted character.
   // BC and other addons can re-render the base while our compositor waits for
   // item-specific source canvases. These clones are detached and local only.
   function pendingPrivateRoomClone(c) {
@@ -1368,7 +1331,7 @@
     ctx.drawImage(replica.Canvas,0,0);
     const display=Object.assign(Object.create(Object.getPrototypeOf(replica)),replica);
     display.Canvas=snapshot;
-    display.CanvasBlink=snapshot; // don't flash unscaled art during blink
+    display.CanvasBlink=snapshot; // don't flash unadjusted art during blink
     display.__PawPrivateReplica=true;display.__PawPrivateDisplay=true;display.MustDraw=false;
     return display;
   }
@@ -1379,7 +1342,7 @@
   }
   function geometrySignature(c,look,tuned,fit,braChest,pose){
     if(!tuned.length)return null;
-    // Position/scale/rotation/opacity don't change the native layer extraction.
+    // Opacity does not change the native layer extraction.
     // Everything else that affects native art is part of the key.
     const records=look.map(r=>{const {tune,...rest}=r;const layer=normalizeTune({priority:tune?.priority,layerOffsets:tune?.layerOffsets});return layer?{...rest,tune:layer}:rest;});
     return JSON.stringify([fit,braChest,pose,c.Gender,c.AssetFamily,c.ActivePose,c.Pose,c.Canvas?.width,c.Canvas?.height,records,tuned.map(r=>r.group)]);
@@ -1390,9 +1353,8 @@
     ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(recipe.base,0,0);
     for(const entry of recipe.overlays){
       const t=byGroup.get(entry.group),b=entry.bounds;if(!t)return false;
-      ctx.save();ctx.globalAlpha=t.opacity/100;ctx.translate(b.x+b.w/2+t.x,b.y+b.h/2+t.y);
-      ctx.rotate(t.angle*Math.PI/180);ctx.scale((t.scaleX/100)*(t.mirrorX?-1:1),(t.scaleY/100)*(t.mirrorY?-1:1));
-      ctx.drawImage(entry.canvas,-b.w/2,-b.h/2);ctx.restore();
+      ctx.save();ctx.globalAlpha=t.opacity/100;
+      ctx.drawImage(entry.canvas,b.x,b.y);ctx.restore();
     }
     return true;
   }
@@ -1405,7 +1367,6 @@
     braChest=normalizeBraChest(c,braChest);
     pose=normalizePrivatePose(pose);
     const room=cache===app.clones,studio=cache===app.studioClones,st=app.studio;
-    const drag=!!st&&cache===st.dragTempClones;
     const cached=cache.get(c);
     const expired=room&&cached?.dirty&&!cached.pending&&!app.freezePrivateAnimations&&!cached.tuned&&performance.now()-cached.builtAt>=ANIMATED_INTERVAL;
     if (!expired && cached && cached.lookRef===look && cached.fit===fit && cached.braChest===braChest && cached.pose===pose && (!room||(cached.generation===app.generation&&cached.partner===app.selected))) {
@@ -1413,7 +1374,7 @@
       if(room && cached.pending && cached.fallback)app.pendingFrameReuses++;
       return cached.pending ? cached.fallback : (cached.clone||cached.fallback||null);
     }
-    const tuned=look.filter(r=>r.tune && hasGeometryTune(r.tune) && adjustableRecord(c,r)).slice(0,5);
+    const tuned=look.filter(r=>r.tune && hasOpacityTune(r.tune) && adjustableRecord(c,r)).slice(0,5);
     const signature=studio?geometrySignature(c,look,tuned,fit,braChest,pose):null;
     const recipe=signature&&st?.geometryCache;
     if(recipe&&recipe.signature===signature&&recipe.character===c&&recipe.appearance===c.Appearance&&recipe.registry===getRegistry()){
@@ -1426,7 +1387,7 @@
         }
       }catch(err){app.diagnostics.lastError='Geometry cache: '+String(err);st.geometryCache=null;}
     }
-    if(room)app.privateCloneBuilds++;else if(studio||drag)perf.studioBuilds++;
+    if(room)app.privateCloneBuilds++;else if(studio)perf.studioBuilds++;
     const appearance=appearanceFor(c,look,fit,braChest);
     if(!appearance) {app.diagnostics.render='appearance data could not be normalized';return null;}
     const replica=Object.assign(Object.create(Object.getPrototypeOf(c)),c);
@@ -1445,17 +1406,16 @@
     replica.__PawPrivateReplica=true;
     if(typeof CharacterLoadCanvas!=='function') {app.diagnostics.render='CharacterLoadCanvas is unavailable';return null;}
     const previous=room ? app.lastCompleteRoomFrames.get(c) : null;
-    // A previous fully adjusted frame is preferable to the public unscaled
+    // A previous fully adjusted frame is preferable to the public unadjusted
     // outfit while the replacement is being composed. A blank private canvas
-    // prevents a 100%-size flash on the very first frame after joining.
+    // prevents a full-opacity flash on the very first frame after joining.
     const fallback=room ? ((previous?.partner===app.selected && previous.clone) || (tuned.length?pendingPrivateRoomClone(c):null)) : null;
     const record={lookRef:look,fit,braChest,pose,generation:app.generation,
       pending:true,clone:null,fallback,failed:false,partner:room?app.selected:0,tuned:!!tuned.length,builtAt:performance.now(),dirty:false};
     cache.set(c,record);
     const active=()=>cache.get(c)===record && (!parentActive||parentActive()) &&
       (!room || (app.enabled && inRoom() && cache===app.clones && record.generation===app.generation && record.partner===app.selected && effectiveProfile(c)?.look===look)) &&
-      (!studio || (app.studio===st && cache===app.studioClones)) &&
-      (!drag || (app.studio===st && cache===st.dragTempClones));
+      (!studio || (app.studio===st && cache===app.studioClones));
     let synchronous=true,nativeDeadline=null;
     const notify=()=>{if(onReady && !synchronous && active())onReady();};
     const finish=(composed=true)=>{
@@ -1545,7 +1505,7 @@
   }
   // Self-contained private compositor (not Liko-AEE's source code). It renders
   // each tuned clothing/accessory group once with the item omitted, then
-  // uses the changed pixels as a movable visual layer on the detached canvas.
+  // uses the changed pixels as an opacity-adjusted visual layer on the detached canvas.
   // BC's native layer-order/alpha APIs differ by build, so this intentionally
   // does not write AEE properties to public Items or claim native layer parity.
   function applyPrivateItemTuning(c,replica,look,tuned,fit,braChest,pose,onDone,active=()=>true) {
@@ -1689,7 +1649,6 @@
   function closeStudio() {
     if(app.studioResizeObserver){app.studioResizeObserver.disconnect();app.studioResizeObserver=null;}
     app.nativeThumbToken=(app.nativeThumbToken||0)+1;
-    if(app.studio){app.studio.dragTempLook=null;app.studio.dragTempClones=null;}
     cancelStudioArtwork();clearTimeout(app.studioLatePaint);clearTimeout(app.studioLatePaint2);
     if(app.studioPaintFrame!=null){cancelAnimationFrame(app.studioPaintFrame);app.studioPaintFrame=null;}
     app.studio=null;app.studioClones=new WeakMap();app.studioFit=null;app.studioDrawTicket++;
@@ -1768,7 +1727,7 @@
     if(subject===pid && app.peers.get(pid)?.accept===false){setStatus('Your partner disabled remote styling.');return;}
     const current=(!stored?.removed && Array.isArray(stored?.look))?stored.look:app.remote[key(pid,subject)]?.look;
     const source=(!stored?.removed&&Array.isArray(stored?.look))?stored:app.remote[key(pid,subject)];
-    app.studio={partner:pid,subject,look:cloneJson(current||snapshot(c)),fit:normalizeFit(source?.fit),braChest:normalizeBraChest(c,source?.braChest),pose:normalizePrivatePose(source?.pose),dirty:false,remoteChanged:false,overwriteConfirmed:false,undo:[],redo:[],comparePublic:false,dragEnabled:false,dragGroup:null,dragTempLook:null,dragTempClones:null};
+    app.studio={partner:pid,subject,look:cloneJson(current||snapshot(c)),fit:normalizeFit(source?.fit),braChest:normalizeBraChest(c,source?.braChest),pose:normalizePrivatePose(source?.pose),dirty:false,remoteChanged:false,overwriteConfirmed:false,undo:[],redo:[],comparePublic:false};
     app.nativeMode='slots';app.nativeTab='Clothing';app.nativePage=0;app.nativeSearch='';app.nativeSearchAsset='';app.nativeGroup='';
     app.studioClones=new WeakMap();app.editorSubject=subject;app.editorTab='Clothing';app.editorSearch='';app.editorPage=0;
     const groups=assetGroups(c).filter(g=>groupClass(g)==='Clothing');
@@ -1789,7 +1748,7 @@
   }
   // A fine-tune slider changes the image of ONE existing item, not the
   // gallery selection. Avoid rebuilding 6 complete thumbnail characters and
-  // every wardrobe control just to resize/move/fade the chosen accessory.
+  // every wardrobe control just to fade the chosen accessory.
   function modifyStudioTuneFast(callback) {
     const st=app.studio;if(!st)return;
     const c=findChar(st.subject);if(!c)return;
@@ -1878,12 +1837,12 @@
     currentPartner();
     label(panel,'Private partner');
     makeSelect(panel,available.map(c=>[member(c),`${c.Name||member(c)} (#${member(c)})`]),app.selected,v=>{
-      stopCuddle();app.selected=Number(v);app.editorSubject=0;saveSettings();refreshView();sendHello(app.selected,true);renderPanel();
+      app.selected=Number(v);app.editorSubject=0;saveSettings();refreshView();sendHello(app.selected,true);renderPanel();
     });
     const partner=currentPartner(),pid=member(partner),peer=app.peers.get(pid);
     append(panel,node('div',peer?.enabled?('● Partner addon detected · '+(peer.version===VERSION?'Both on '+VERSION.replace('-beta','')+' · Viewing':'Partner version '+(peer.version||'unknown')+' (update both accounts)')):peer?'Partner disabled sharing':'Waiting for partner addon','pwr-badge'));
     checkbox(panel,'View private appearances (on my screen)',app.enabled,v=>{
-      app.enabled=v;if(!v)stopCuddle();saveSettings();refreshView();if(v)sendHello(pid,true);else syncSend(pid,{type:'DISABLED'});renderPanel();
+      app.enabled=v;saveSettings();refreshView();if(v)sendHello(pid,true);else syncSend(pid,{type:'DISABLED'});renderPanel();
     });
     checkbox(panel,'Freeze BC animation frames in my private view (faster)',app.freezePrivateAnimations,v=>{
       app.freezePrivateAnimations=v;saveSettings();refreshView();renderPanel();
@@ -1896,28 +1855,6 @@
       app.allowPartnerEdits=v;saveSettings();refreshView();sendHello(pid,true);renderPanel();
     });
     append(panel,node('div',`Mode: VIEWING · no active edits${app.studio?' (studio open separately)':''}`,'pwr-badge'));
-    append(panel,node('h3','Private pair pose · Cuddle (experimental)'));
-    const cuddleOn=cuddleActive(),q=app.cuddle;
-    const cuddleBox=node('div',undefined,'pwr-badge');append(panel,cuddleBox);
-    append(cuddleBox,node('p',cuddleOn?'Cuddle is active on this screen.':'Cuddle is off. Both clients can independently choose the same arrangement.','pwr-help'));
-    let moving=q?.moving||pid,side=q?.side||'left',distance=q?.distance??110,vertical=q?.vertical??28;
-    label(cuddleBox,'Character to move');
-    makeSelect(cuddleBox,[[member(me()),me()?.Name||'My character'],[pid,partner.Name||'Partner']],moving,v=>{moving=Number(v);});
-    label(cuddleBox,'Side of the other character');
-    makeSelect(cuddleBox,[['left','Left'],['right','Right']],side,v=>{side=v;});
-    const numberControl=(title,value,min,max,change)=>{
-      const row=node('label');row.textContent=title+' ';
-      const input=node('input');input.type='number';input.min=String(min);input.max=String(max);input.step='5';input.value=String(value);
-      input.style.width='85px';input.addEventListener('input',()=>change(Number(input.value)));append(row,input);append(cuddleBox,row);
-    };
-    numberControl('Spacing (smaller = closer)',distance,0,300,v=>{distance=v;});
-    numberControl('Vertical offset',vertical,-150,150,v=>{vertical=v;});
-    const cuddleButtons=node('div',undefined,'pwr-row');append(cuddleBox,cuddleButtons);
-    append(cuddleButtons,button(cuddleOn?'Apply cuddle position':'Start cuddle',()=>{
-      const ok=startCuddle(moving,side,distance,vertical);
-      setStatus(ok?'Cuddle enabled locally. Use the same character and offsets on the other client.':'Cuddle is unavailable for this pair.');renderPanel();
-    }),button('End cuddle',()=>{stopCuddle();requestRoomRedraw();setStatus('Normal room placement restored.');renderPanel();},'pwr-secondary'));
-    append(cuddleBox,node('p','Visual only: existing body poses and native draw order are kept. End cuddle before clicking an overlapping character or using Echo cuddle. No outfit or position packets are sent.','pwr-help'));
     append(panel,node('h3','Open wardrobe studio'));
     const targets=node('div',undefined,'pwr-row');
     const stylePartner=button(`Style ${partner.Name||'partner'}`,()=>beginStudio(pid),'');
@@ -2063,9 +2000,9 @@
   function scheduleSelectedArtworkRefresh(st,c) {
     for(const id of artworkTimers)clearTimeout(id);artworkTimers=[];
     const look=st.look,fit=st.fit,chest=st.braChest,pose=st.pose;
-    const valid=()=>app.studio===st&&st.look===look&&st.fit===fit&&st.braChest===chest&&st.pose===pose&&!st.comparePublic&&!st.dragTempLook;
+    const valid=()=>app.studio===st&&st.look===look&&st.fit===fit&&st.braChest===chest&&st.pose===pose&&!st.comparePublic;
     // Retain one late native-art retry for asynchronously loaded sprites.
-    if(!look.some(r=>hasGeometryTune(r.tune)))artworkTimers.push(setTimeout(()=>{
+    if(!look.some(r=>hasOpacityTune(r.tune)))artworkTimers.push(setTimeout(()=>{
       if(!valid())return;
       const old=app.studioClones.get(c);if(old?.pending)return;
       app.studioClones.delete(c);drawStudioCanvas();
@@ -2087,9 +2024,7 @@
       let source=null;
       if(st.comparePublic)source=c.Canvas;
       else {
-        const look=st.dragTempLook||st.look;
-        const clones=st.dragTempLook?(st.dragTempClones||app.studioClones):app.studioClones;
-        const clone=getRenderClone(c,look,clones,()=>{
+        const clone=getRenderClone(c,st.look,app.studioClones,()=>{
           if(app.studio===st && !st.comparePublic)drawStudioCanvas();
         },st.fit,st.braChest,st.pose);
         source=clone?.Canvas;
@@ -2168,32 +2103,6 @@
     const sceneInner=node('div',undefined,'pwr-scene-inner');scene.appendChild(sceneInner);
     const canvas=oldCanvas||node('canvas');canvas.className='pwr-character-canvas';
     if(!oldCanvas){canvas.width=500;canvas.height=1000;}sceneInner.appendChild(canvas);
-    if(st.dragEnabled && app.nativeMode==='adjust') {
-      const catcher=node('div',undefined,'pwr-drag-catcher');scene.appendChild(catcher);
-      let start=null;
-      catcher.addEventListener('pointerdown',event=>{
-        if(event.button!==0 && event.pointerType==='mouse')return;
-        const item=st.look.find(x=>x.group===app.nativeGroup);
-        if(!item||!adjustableRecord(c,item))return;
-        start={pointer:event.pointerId,x:event.clientX,y:event.clientY,group:app.nativeGroup};
-        try{catcher.setPointerCapture(event.pointerId);}catch(_){ }
-      });
-      catcher.addEventListener('pointerup',event=>{
-        if(!start || start.pointer!==event.pointerId)return;
-        const dx=event.clientX-start.x,dy=event.clientY-start.y;
-        const fit=app.studioFit;
-        const ratio=fit?.visible?.[3] && fit?.fixedHeight ?fit.visible[3]/fit.fixedHeight:2;
-        const target=start.group;start=null;
-        if(Math.abs(dx)+Math.abs(dy)<2)return;
-        modifyStudioTuneFast(list=>{
-          const item=list.find(r=>r.group===target);if(!item)return;
-          const previous={...DEFAULT_TUNE,...(item.tune||{})};
-          const updated=normalizeTune({...previous,x:previous.x+Math.round(dx*ratio),y:previous.y+Math.round(dy*ratio)});
-          if(updated)item.tune=updated;else delete item.tune;
-        });
-      });
-      catcher.addEventListener('pointercancel',()=>{start=null;});
-    }
     const previewTools=node('div',undefined,'pwr-preview-tools');left.appendChild(previewTools);
     append(previewTools,node('span','Backdrop'));
     makeSelect(previewTools,[['violet','Violet'],['rose','Rose'],['midnight','Midnight'],['garden','Garden'],['neutral','Neutral'],['custom','Custom URL'],['local','Local image']],app.background,value=>{
@@ -2395,7 +2304,7 @@
           modifyStudio(list=>{const item=list.find(x=>x.group===currentGroup.Name);if(item)item.use={type:choice.type,...(choice.typeRecord?{typeRecord:choice.typeRecord}:{})};});
         }));
       }
-      append(controls,button('Fine-tune position / size',()=>showMode('adjust')));
+      append(controls,button('Opacity / drawing layers',()=>showMode('adjust')));
       pages.style.display='none';
     } else if(app.nativeMode==='adjust') {
       heading.textContent='Adjust selected item';append(headActions,button('◀ Back',()=>showMode('slots')));
@@ -2404,12 +2313,7 @@
       if(!rec||!adjustableRecord(c,rec))append(controls,node('p','Select adjustable clothing or an accessory first.','pwr-note'));
       else{
         append(controls,node('strong',displayName(rec.asset)));
-        const enable=node('label');enable.style.cssText='display:flex;gap:8px;align-items:center';
-        const cb=node('input');cb.type='checkbox';cb.checked=!!st.dragEnabled;
-        cb.addEventListener('change',()=>{st.dragEnabled=cb.checked;renderStudio();});
-        append(enable,cb,node('span','Drag item on character preview'));
-        controls.appendChild(enable);
-        const fields=[['x','X position',-180,180],['y','Y position',-250,250],['scaleX','Width',40,180],['scaleY','Height',40,180],['angle','Rotation',-180,180],['opacity','Opacity',0,100]];
+        const fields=[['opacity','Opacity',0,100]];
         for(const [field,title,min,max] of fields){
           const row=node('div',undefined,'pwr-setting-row');controls.appendChild(row);
           append(row,node('label',title));
@@ -2476,8 +2380,8 @@
             if(t)item.tune=t;else delete item.tune;
           });refreshLayerRows();
         }));
-        if(st.look.some(r=>hasGeometryTune(r.tune)))append(layering,node('p','Items with position, scale, rotation or opacity adjustments still use the experimental overlay compositor. For exact native overlap, reset those transforms on the affected items.','pwr-note'));
-        append(layering,button('Reset transforms only (keep layers)',()=>modifyStudio(list=>{
+        if(st.look.some(r=>hasOpacityTune(r.tune)))append(layering,node('p','Items with custom opacity still use the experimental overlay compositor. Reset opacity to 100% for native rendering and better performance.','pwr-note'));
+        append(layering,button('Reset opacity (keep layers)',()=>modifyStudio(list=>{
           const item=list.find(x=>x.group===currentGroup.Name);if(!item)return;
           const old=normalizeTune(item.tune);if(!old)return;
           const t=normalizeTune({priority:old.priority,layerOffsets:old.layerOffsets});
@@ -2566,7 +2470,6 @@
     if(!app.ready)return;
     if(member(me())&&member(me())!==app.lastAccount){closeStudio();cancelNetwork('');loadSettings();invalidate();}
     checkNetworkRoom();
-    if(app.cuddle)cuddleActive();
     for(const id of app.peers.keys())if(!eligible(id)){app.peers.delete(id);app.lastSent.delete(id);for(const subject of [member(me()),id])app.netReplays.delete(key(id,subject));}
     // Do not deserialize the full wardrobe every heartbeat; it can undo draft UI state.
     const ps=partners();
@@ -2638,8 +2541,7 @@
         const fit=draft?draft.fit:privateFit(c);
         return {...braFitInfo(c,look,fit,draft?draft.braChest:privateBraChest(c)),subject:member(c),editing:!!draft,privateOnly:true};
       },
-      cuddleStatus(){return {active:cuddleActive(),settings:app.cuddle?{...app.cuddle}:null,roomHookAvailable:app.roomDrawHookAvailable,roomDrawSeen:app.roomDrawHookSeen,frameHook:app.cuddleRunHook,draws:app.cuddleDraws,last:app.cuddleLast,localOnly:true};},
-      endCuddle(){stopCuddle();requestRoomRedraw();if(app.panel)renderPanel();},
+
       roomRenderStatus() {
         const p=currentPartner();
         return {version:VERSION,screen:typeof CurrentScreen!=='undefined'?CurrentScreen:'unknown',
@@ -2677,7 +2579,7 @@
       savedOutfits(){return app.studio?savedOutfitsFor(app.studio).map(x=>({id:x.id,name:x.name,savedAt:x.savedAt})):[];},
       resetLauncher(){app.launcherPosition=null;saveSettings();applyLauncherPosition();},
       // Emergency local-only switch, never changes public appearance.
-      disable(){const partner=currentPartner();stopCuddle();app.enabled=false;closeStudio();saveSettings();refreshView();if(partner)syncSend(member(partner),{type:'DISABLED'});if(app.panel)renderPanel();},
+      disable(){const partner=currentPartner();app.enabled=false;closeStudio();saveSettings();refreshView();if(partner)syncSend(member(partner),{type:'DISABLED'});if(app.panel)renderPanel();},
     });
     console.log(`[Paw Private Wardrobe] ${VERSION} initialized`);
   }
