@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Paw Private Wardrobe (Two-Person)
 // @namespace    https://bondageprojects.com/
-// @version      0.3.13-beta
+// @version      0.3.16-beta
 // @description  Private outfits with pose selection, unrestricted catalog and native-style editing.
 // @match        https://*.bondageprojects.elementfx.com/R*
 // @match        https://*.bondageprojects.com/R*
@@ -14,7 +14,7 @@
 // ==/UserScript==
 
 /*
- * Paw Private Wardrobe, beta 0.3.13
+ * Paw Private Wardrobe, beta 0.3.16
  * Both participants install this userscript. Both must be in the same chatroom.
  * Default state is VIEWING. Editing requires deliberately opening the studio.
  * A studio draft NEVER shadows incoming saved partner looks in the chatroom.
@@ -23,12 +23,16 @@
  * All detected bras default to the smallest available female BodyUpper artwork.
  * Private item opacity and native drawing-layer order are supported.
  * 0.3.13: Removed item resizing, position, rotation, mirroring and pair cuddle placement.
+ * 0.3.14: Native-only performance defaults; global drawing fallbacks opt-in on reload.
+ * 0.3.15: Quiet peer handshake, no idle traffic between established peers, network isolation diagnostic.
+ * 0.3.16: On-demand render hooks, bounded deferred inbox, quiet selected-partner discovery, reduced normalization and explicit isolation diagnostics.
+ * Stored opacity values are retained but not rendered unless explicitly enabled.
  * Not a secrecy system: BC's server and other client mods may inspect game packets.
  * Does not change rules, permissions, restraints, or official game appearance.
  */
 (() => {
   'use strict';
-  const VERSION = '0.3.13-beta';
+  const VERSION = '0.3.16-beta';
   const MARKER = 'PWRD1:';
   const MAX_ITEMS = 240;
   const HIDE_ITEM = '@private-remove';
@@ -133,9 +137,10 @@
 `;
   const app = {
     ready: false, mod: null, enabled: true, allowPartnerEdits: true, freezePrivateAnimations: true,
+    compatCanvas:false, renderOpacity:false, canvasFallbackInstalled:false, renderSuspended:false,
     selected: 0, panel: null, launcher: null, status: 'Starting...',
     profiles: {}, outfits: {}, launcherPosition: null, favorites: {}, favoritesOnly: false, sections: {slots:true,styles:true,tuning:false,use:false,colors:false,outfits:false}, activeColorLayer: 0, studioDrawTicket: 0, remote: {}, studio: null, studioPanel: null, studioClones: new WeakMap(), studioResizeObserver: null, studioFit: null, studioLayout: 'bc', previewSize: 380, showBackgroundTools: false, background: 'violet', customBackground: '', sessionBackground: '', showThumbnails: true, thumbnailFocus: 'item', lastSent: new Map(), peers: new Map(),
-    netQueue: [], netTimer: null, netLastSend: -Infinity, netRoom: null, netSession: Math.random().toString(36).slice(2), netReplays: new Map(), netStats: {partsSent:0, cancelled:0, duplicateStates:0, replaySuppressed:0, peakParts:0},
+    netQueue: [], netTimer: null, netLastSend: -Infinity, netRoom: null, netSession: Math.random().toString(36).slice(2), netReplays: new Map(), networkPaused:false, netStats: {partsSent:0, partsReceived:0, ignoredParts:0, helloSent:0, helloReceived:0, helloUnchanged:0, receiveMs:0, maxReceiveMs:0, cancelled:0, duplicateStates:0, replaySuppressed:0, peakParts:0},
     packets: new Map(), clones: new WeakMap(), lastCompleteRoomFrames: new WeakMap(), pendingRoomFrames: new WeakMap(), generation: 1, privateCloneBuilds: 0, privateCloneCacheHits: 0, frozenBaseRefreshes: 0, pendingFrameReuses: 0, atomicFrameSwaps: 0,
     drawScope: 0, nativeDrawScope: 0, roomDrawHookAvailable: false, roomDrawHookSeen: false, roomDrawCalls: 0, privateDrawCalls: 0, nativeDrawSkips: 0, canvasHookCalls: 0, privateCanvasCalls: 0, canvasHookNames: [], nativeHookNames: [], renderReadyChecks: 0,
     editorSubject: 0, editorGroup: '', editorAsset: '', editorTab: 'Clothing', editorPage: 0, editorSearch: '', lastAccount: 0,
@@ -145,9 +150,16 @@
   const perf = {catalogBuilds:0, pairScans:0, studioPaints:0, studioBuilds:0,
     cancelledComposites:0, diffPasses:0, roomRedraws:0, animatedRefreshThrottles:0, queuedRoomBuilds:0, roomBuildJobs:0, staleRoomJobs:0, nativeReplicaReloadsBlocked:0, skippedStudioPaints:0, pairCacheHits:0, nativeBuildMs:0, nativeBuildMaxMs:0, nativeBuildCalls:0, diffMs:0, diffMaxMs:0, geometryCacheHits:0, geometryCacheBuilds:0, failedRoomBuilds:0};
   const ANIMATED_INTERVAL=250, ROOM_BUILD_GAP=50;
+  const renderHooks=new Map(), inbox=[], completedPackets=new Map();
+  let inboxTimer=null, renderHooksActive=false, renderHookFailure=false, renderHooksUnavailable=false;
+  let inboxEpoch=0, lastPairIdentity=null;
+  Object.assign(perf,{renderHookAttaches:0,renderHookDetaches:0,drawHookCalls:0,loadHookCalls:0,frameHookCalls:0,heartbeatCalls:0,heartbeatMs:0,heartbeatMaxMs:0,profileChecks:0,settingsWrites:0,settingsSkips:0,settingsWriteMs:0});
+  Object.assign(app.netStats,{inboxDropped:0,inboxPeak:0,inboxBatches:0,packetProcessingMs:0,packetProcessingMaxMs:0,duplicateParts:0,duplicatePackets:0,invalidParts:0});
+  const MAX_INBOX=256, INBOX_BATCH=8, INBOX_GAP=12, MAX_COMPLETED_PACKETS=128;
+  let lastSavedText=null,lastSavedAccount=0;
   let pairMemo=null, roomWork=false;
   const roomJobs=new Map();let roomJobTimer=null;
-  let frameDepth=0, framePair=undefined, replicaLoadDepth=0;
+  let frameDepth=0, framePair=undefined, replicaLoadDepth=0, compareRunning=false;
   const me = () => (typeof Player !== 'undefined' && Player && Number.isInteger(Player.MemberNumber) ? Player : null);
   const member = c => (c && Number.isInteger(c.MemberNumber) ? c.MemberNumber : 0);
   const inRoom = () => typeof ChatRoomCharacter !== 'undefined' && Array.isArray(ChatRoomCharacter) && !!me() && (typeof CurrentScreen === 'undefined' || CurrentScreen === 'ChatRoom');
@@ -248,11 +260,11 @@
   }
   const isOwnerOf = (owner, sub) => {
     if (!owner || !sub || owner === sub) return false;
-    try { if (typeof sub.IsOwnedByCharacter === 'function' && sub.IsOwnedByCharacter(owner)) return true; } catch (_) {}
-    try { if (owner === me() && typeof sub.IsOwnedByPlayer === 'function' && sub.IsOwnedByPlayer()) return true; } catch (_) {}
     const id = member(owner), sid = member(sub);
     if (sub.Ownership && Number(sub.Ownership.MemberNumber) === id && id > 0) return true;
     if (owner === me() && owner.SubmissivesList && typeof owner.SubmissivesList.has === 'function' && owner.SubmissivesList.has(sid)) return true;
+    try { if (typeof sub.IsOwnedByCharacter === 'function' && sub.IsOwnedByCharacter(owner)) return true; } catch (_) {}
+    try { if (owner === me() && typeof sub.IsOwnedByPlayer === 'function' && sub.IsOwnedByPlayer()) return true; } catch (_) {}
     return false;
   };
   const related = (a, b) => !!(a && b && member(a) && member(b) && (isOwnerOf(a, b) || isOwnerOf(b, a)));
@@ -488,8 +500,9 @@
     const type=typeof raw.type==='string'?raw.type:typeof raw.Type==='string'?raw.Type:null;
     if(type===null)return null;
     const choices=itemVisualOptions(asset);
+    const wanted=raw.typeRecord?JSON.stringify(raw.typeRecord):null;
     const chosen=choices.find(x=>x.type===type && (
-      !raw.typeRecord || JSON.stringify(raw.typeRecord)===JSON.stringify(x.typeRecord)));
+      wanted===null || wanted===JSON.stringify(x.typeRecord)));
     return chosen?{type:chosen.type,...(chosen.typeRecord?{typeRecord:chosen.typeRecord}:{})}:null;
   }
   function applyItemUse(item,asset,use) {
@@ -594,7 +607,9 @@
   // Unknown public appearance records are preserved by appearanceFor() when rendering.
   const normalizeLook = (c, look) => {
     if (!c || !Array.isArray(look) || look.length > MAX_ITEMS) return {look:null, dropped:['Invalid or oversized wardrobe']};
-    const seen=new Set(), result=[], dropped=[];
+    const seen=new Set(), included=new Set(), result=[], dropped=[];
+    const publicByGroup=new Map();
+    for(const item of c.Appearance||[]){const name=item?.Asset?.Group?.Name;if(name&&!publicByGroup.has(name))publicByGroup.set(name,item);}
     for (const raw of look) {
       if (!raw || typeof raw.group !== 'string' || typeof raw.asset !== 'string') {
         dropped.push('Malformed appearance entry'); continue;
@@ -605,7 +620,7 @@
       if (group?.Category === 'Item' && raw.asset === HIDE_ITEM) {
         // A visual-only removal marker hides real equipment from the private
         // drawing without modifying the character's actual item state.
-        result.push({group:group.Name,asset:HIDE_ITEM,color:'Default'});
+        result.push({group:group.Name,asset:HIDE_ITEM,color:'Default'});included.add(group.Name);
         continue;
       }
       const asset=assetByName(c,group,raw.asset);
@@ -617,11 +632,11 @@
       const tune=adjustableRecord(c,normalized)?normalizeAssetTune(raw.tune,asset):null;
       const use=normalizeItemUse(asset,raw.use);
       if(use)normalized.use=use;
-      result.push(withTune(normalized,tune));
+      result.push(withTune(normalized,tune));included.add(group.Name);
     }
     // Mandatory body groups are restored even if a stale saved profile omitted them.
-    for (const g of assetGroups(c)) if (g.Category === 'Appearance' && !g.AllowNone && !result.some(it=>it.group===g.Name)) {
-      const publicItem=(c.Appearance||[]).find(x=>x?.Asset?.Group?.Name===g.Name);
+    for (const g of assetGroups(c)) if (g.Category === 'Appearance' && !g.AllowNone && !included.has(g.Name)) {
+      const publicItem=publicByGroup.get(g.Name);
       const existing=publicItem && assetByName(c,g,publicItem.Asset.Name);
       // Public appearance may use a newer/addon-only mandatory body asset.
       // Leave it untouched rather than replacing it with a random body shape.
@@ -780,7 +795,7 @@
   const configKey = () => `pawPrivateWardrobe:v1:${member(me())}`;
   function loadSettings() {
     const id = member(me()); if (!id || id === app.lastAccount) return;
-    app.lastAccount = id;
+    app.lastAccount = id;lastSavedText=null;lastSavedAccount=0;lastPairIdentity=null;pairMemo=null;framePair=undefined;clearRoomJobs();
     app.profiles = {}; app.outfits = {}; app.favorites = {}; app.remote = {}; app.peers.clear(); app.clones = new WeakMap(); app.lastCompleteRoomFrames=new WeakMap(); app.pendingRoomFrames=new WeakMap();
     app.diagnostics={dropped:[],lastEditSkipped:[],render:'not yet attempted',lastError:'',sync:{stateSent:0,stateReceived:0,ackReceived:0,ackRejected:0,lastSend:null,lastReceive:null,lastAck:null,lastProblem:''}};
     app.lastSent.clear(); app.packets.clear(); app.studio=null; app.studioClones=new WeakMap();
@@ -789,7 +804,9 @@
       const saved = JSON.parse(localStorage.getItem(configKey()) || '{}');
       if (saved && typeof saved === 'object') {
         app.enabled = saved.enabled !== false;
-        app.freezePrivateAnimations = saved.freezePrivateAnimations !== false;
+        app.freezePrivateAnimations = saved.performanceDefaults14 ? saved.freezePrivateAnimations !== false : true;
+        app.compatCanvas = saved.compatCanvas === true;
+        app.renderOpacity = saved.renderOpacity === true;
         app.allowPartnerEdits = saved.allowPartnerEdits !== false && saved.allowOwnerEdits !== false;
         app.selected = Number.isInteger(saved.selected) ? saved.selected : 0;
         app.profiles = saved.profiles && typeof saved.profiles === 'object' ? saved.profiles : {};
@@ -828,18 +845,26 @@
   }
   function saveSettings() {
     if (!me()) return;
-    try { localStorage.setItem(configKey(), JSON.stringify({enabled:app.enabled,freezePrivateAnimations:app.freezePrivateAnimations,allowPartnerEdits:app.allowPartnerEdits,selected:app.selected,profiles:app.profiles,outfits:app.outfits,favorites:app.favorites,launcherPosition:app.launcherPosition,previewModeV3:true,braAutoSmallMigrated215:true,studioLayout:app.studioLayout,background:app.background,previewSize:app.previewSize,customBackground:app.customBackground,showThumbnails:app.showThumbnails,thumbnailFocus:app.thumbnailFocus})); }
+    const started=performance.now(),account=member(me());
+    try { const serialized=JSON.stringify({performanceDefaults14:true,compatCanvas:app.compatCanvas,renderOpacity:app.renderOpacity,enabled:app.enabled,freezePrivateAnimations:app.freezePrivateAnimations,allowPartnerEdits:app.allowPartnerEdits,selected:app.selected,profiles:app.profiles,outfits:app.outfits,favorites:app.favorites,launcherPosition:app.launcherPosition,previewModeV3:true,braAutoSmallMigrated215:true,studioLayout:app.studioLayout,background:app.background,previewSize:app.previewSize,customBackground:app.customBackground,showThumbnails:app.showThumbnails,thumbnailFocus:app.thumbnailFocus});
+      if(lastSavedAccount===account&&lastSavedText===serialized){perf.settingsSkips++;return;}
+      localStorage.setItem(configKey(),serialized);lastSavedText=serialized;lastSavedAccount=account;perf.settingsWrites++;
+    }
     catch(err) { console.warn('[Paw Private Wardrobe] Local save failed:',err); }
+    finally{perf.settingsWriteMs+=performance.now()-started;}
   }
   const currentPartner = () => {
     perf.pairScans++;
-    const ps = partners();
-    if (ps.length === 1 && !ps.some(c => member(c) === app.selected)) app.selected = member(ps[0]);
-    return ps.find(c => member(c) === app.selected) || null;
+    if(!inRoom())return null;
+    const own=me(),selected=app.selected;
+    if(selected){const c=findChar(selected);if(c&&c!==own&&related(own,c))return c;}
+    const ps=partners();
+    if(ps.length===1){app.selected=member(ps[0]);return ps[0];}
+    return null;
   };
   function roomPair(){
     if(frameDepth && framePair!==undefined)return framePair;
-    if(!app.enabled || !inRoom() || !roomWork){if(frameDepth)framePair=null;return null;}
+    if(!app.enabled || app.renderSuspended || !inRoom() || !roomWork){if(frameDepth)framePair=null;return null;}
     const own=me(),roster=ChatRoomCharacter,now=performance.now();
     let pair;
     if(pairMemo&&pairMemo.own===own&&pairMemo.roster===roster&&pairMemo.size===roster.length&&pairMemo.selected===app.selected&&now-pairMemo.at<250&&(!pairMemo.pair||roster.includes(pairMemo.pair.partner))){
@@ -863,7 +888,21 @@
     return entry?.look?entry:null;
   }
   function effectiveLook(c){return effectiveProfile(c)?.look||null;}
-  function updateRoomWork(){roomWork=Object.values(app.profiles).some(x=>Array.isArray(x?.look))||Object.values(app.remote).some(x=>Array.isArray(x?.look));}
+  // Only the selected, eligible pair can need room drawing. Other saved
+  // profiles, disabled peers and closed/disabled views must not keep hooks alive.
+  function updateRoomWork(chosen=undefined){
+    perf.profileChecks++;
+    const partner=app.enabled&&!app.renderSuspended&&inRoom()?(chosen===undefined?currentPartner():chosen):null;
+    const pid=member(partner),mine=member(me()),peer=app.peers.get(pid);
+    const mineKey=pid?key(pid,mine):'',theirKey=pid?key(pid,pid):'';
+    const own=app.allowPartnerEdits?(app.remote[mineKey]||app.profiles[mineKey]):app.profiles[mineKey];
+    const theirs=app.remote[theirKey]||app.profiles[theirKey];
+    const identity=pid?`${mine}:${pid}`:null;
+    if(identity!==lastPairIdentity){lastPairIdentity=identity;pairMemo=null;framePair=undefined;clearRoomJobs();app.clones=new WeakMap();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}
+    roomWork=!!(pid&&peer?.enabled!==false&&(Array.isArray(own?.look)||(peer?.accept!==false&&Array.isArray(theirs?.look))));
+    if(!roomWork)clearRoomJobs();
+    reconcileRenderHooks();
+  }
   function clearRoomJobs(){roomJobs.clear();if(roomJobTimer!==null){clearTimeout(roomJobTimer);roomJobTimer=null;}}
   function scheduleRoomJob(){
     if(roomJobTimer!==null||!roomJobs.size)return;
@@ -872,7 +911,7 @@
       if(!roomJobs.size)return;
       const [c,job]=roomJobs.entries().next().value;roomJobs.delete(c);
       const pair=roomPair();
-      if(job.generation===app.generation && pair && job.partner===pair.pid && effectiveProfile(c,pair)===job.profile && related(pair.own,pair.partner)){
+      if(!app.renderSuspended && job.generation===app.generation && pair && job.partner===pair.pid && effectiveProfile(c,pair)===job.profile && related(pair.own,pair.partner)){
         perf.roomBuildJobs++;
         const profile=job.profile;
         if(app.clones.get(c)?.profile!==profile)app.clones.delete(c);
@@ -900,9 +939,10 @@
     app.clones = new WeakMap();
   }
   function refreshView() {
+    const wasActive=roomWork;
     invalidate();
-    // DrawCharacter renders private clones on demand. Never sync actual BC appearance.
-    requestRoomRedraw();
+    // Only request a native redraw when private art might have changed.
+    if(wasActive||roomWork)requestRoomRedraw();
   }
   let roomRedrawTimer=null;
   function requestRoomRedraw() {
@@ -919,9 +959,11 @@
     if(typeof ServerSocket !== 'undefined' && ServerSocket?.connected===false)return null;
     const name=typeof ChatRoomData!=='undefined'?ChatRoomData?.Name:'';
     const space=typeof ChatRoomSpace!=='undefined'?ChatRoomSpace:'';
-    return JSON.stringify([member(me()),name||'',space||'']);
+    return member(me())+'\x1f'+(name||'')+'\x1f'+(space||'');
   }
+  function clearInbox(){inboxEpoch++;inbox.length=0;completedPackets.clear();if(inboxTimer!==null){clearTimeout(inboxTimer);inboxTimer=null;}}
   function cancelNetwork(reason) {
+    clearInbox();
     if(app.netTimer!==null){clearTimeout(app.netTimer);app.netTimer=null;}
     app.netStats.cancelled+=app.netQueue.length;
     app.netQueue=[];app.packets.clear();app.netReplays.clear();app.lastSent.clear();app.peers.clear();
@@ -929,7 +971,14 @@
   }
   function checkNetworkRoom() {
     const room=networkRoom();
-    if(room!==app.netRoom){const previous=app.netRoom;cancelNetwork('');app.netRoom=room;app.netSession=Math.random().toString(36).slice(2);if(previous!==null){app.remote={};invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}else{pairMemo=null;framePair=undefined;}}
+    if(room!==app.netRoom){
+      const previous=app.netRoom;
+      const retained=room?inbox.filter(data=>data.room===room&&data.epoch===inboxEpoch):[];
+      cancelNetwork('');app.netRoom=room;app.netSession=Math.random().toString(36).slice(2);
+      for(const data of retained){data.epoch=inboxEpoch;inbox.push(data);}
+      if(previous!==null){app.remote={};invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}else{pairMemo=null;framePair=undefined;}
+      scheduleInbox();
+    }
     return room;
   }
   function queuedParts(){return app.netQueue.reduce((n,j)=>n+j.total-j.index,0);}
@@ -939,6 +988,7 @@
     app.netTimer=setTimeout(()=>{app.netTimer=null;pumpNetwork();},delay);
   }
   function pumpNetwork() {
+    if(app.networkPaused)return;
     const room=checkNetworkRoom();if(!room)return;
     while(app.netQueue.length) {
       const job=app.netQueue[0],peer=app.peers.get(job.target);
@@ -958,6 +1008,7 @@
   }
   const syncSend = (target, payload) => {
     const sync=app.diagnostics.sync;
+    if(app.networkPaused)return false;
     const room=checkNetworkRoom();
     if (!room || !eligible(target) || typeof ServerSend !== 'function') {
       sync.lastProblem='Partner is not in the room or ServerSend is unavailable.'; return false;
@@ -988,6 +1039,7 @@
     const job={room,target,type,subject,tx,packed,total,index:0,created:Date.now()};
     app.netQueue.push(job);
     app.netStats.peakParts=Math.max(app.netStats.peakParts,queuedParts());
+    if(type==='HELLO')app.netStats.helloSent++;
     scheduleNetwork();
     return true; // accepted into the bounded queue, not proof of delivery
   };
@@ -1029,66 +1081,140 @@
       if(sent)app.netReplays.set(replayKey,signature);
     }
   }
-  function sendHello(id, force=false) {
-    if(!checkNetworkRoom())return;
+  function sendHello(id, force=false, request=true) {
+    if(app.networkPaused || !app.enabled || !checkNetworkRoom())return;
     const last = app.lastSent.get(id) ?? -Infinity;
-    if (!force && Date.now() - last < RETRY_MS) return;
-    if(syncSend(id,{type:'HELLO',enabled:app.enabled,accept:app.allowPartnerEdits,script:VERSION,session:app.netSession,revisions:knownRevisions(id)}))app.lastSent.set(id,Date.now());
+    // Once discovered, do not broadcast periodic HELLOs. A joining/reloaded
+    // client requests a reply; explicit resync or permission changes also do.
+    if(!force && (app.peers.has(id) || Date.now()-last<RETRY_MS))return;
+    if(syncSend(id,{type:'HELLO',enabled:true,accept:app.allowPartnerEdits,script:VERSION,session:app.netSession,revisions:knownRevisions(id),request}))app.lastSent.set(id,Date.now());
+  }
+  function setNetworkPaused(value){
+    const paused=!!value;if(paused===app.networkPaused)return paused;
+    app.networkPaused=paused;clearInbox();
+    if(app.netTimer!==null){clearTimeout(app.netTimer);app.netTimer=null;}
+    app.netStats.cancelled+=app.netQueue.length;app.netQueue=[];app.packets.clear();
+    if(!paused){checkNetworkRoom();app.netSession=Math.random().toString(36).slice(2);app.lastSent.clear();app.netReplays.clear();const partner=currentPartner();if(app.enabled&&partner)sendHello(member(partner),true);}
+    if(app.panel && app.panel.style.display!=='none')renderPanel();
+    return paused;
+  }
+  function setViewing(value){
+    const enabled=!!value;if(enabled===app.enabled)return enabled;
+    const ids=new Set(app.peers.keys());const selected=currentPartner();if(selected)ids.add(member(selected));
+    app.enabled=enabled;clearInbox();
+    if(app.netTimer!==null){clearTimeout(app.netTimer);app.netTimer=null;}
+    app.netStats.cancelled+=app.netQueue.length;app.netQueue=[];app.packets.clear();app.lastSent.clear();app.netReplays.clear();
+    if(enabled){app.netSession=Math.random().toString(36).slice(2);app.peers.clear();if(!app.networkPaused&&selected)sendHello(member(selected),true);}
+    else {if(app.studio)closeStudio();if(!app.networkPaused)for(const id of ids)if(eligible(id))syncSend(id,{type:'DISABLED'});}
+    saveSettings();refreshView();return enabled;
+  }
+  function queueIncoming(data){
+    if(app.networkPaused||!app.enabled){app.netStats.ignoredParts++;return;}
+    const content=data?.Content;
+    // Reject oversized strings before regex, decoding or queue allocation.
+    if(typeof content!=='string'||content.length>CHUNK_SIZE+100){app.netStats.invalidParts++;return;}
+    const sender=Number(data.Sender||data.MemberNumber);
+    if(!Number.isSafeInteger(sender)||sender<=0||sender===member(me())){app.netStats.invalidParts++;return;}
+    if(inbox.length>=MAX_INBOX){app.netStats.inboxDropped++;return;}
+    // Copy primitives only. The native chat hook never runs JSON parsing,
+    // wardrobe validation, storage writes or redraws on the packet call stack.
+    const room=networkRoom();if(!room)return;
+    inbox.push({Content:content,Sender:sender,room,epoch:inboxEpoch});
+    app.netStats.inboxPeak=Math.max(app.netStats.inboxPeak,inbox.length);
+    scheduleInbox();
+  }
+  function scheduleInbox(){
+    if(inboxTimer!==null||!inbox.length||app.networkPaused||!app.enabled)return;
+    inboxTimer=setTimeout(()=>{
+      const started=performance.now();app.netStats.inboxBatches++;
+      checkNetworkRoom();
+      // checkNetworkRoom may have installed a replacement timer after
+      // clearing an old room's queue; cancel that timer before draining here.
+      if(inboxTimer!==null)clearTimeout(inboxTimer);inboxTimer=null;
+      for(let i=0;i<INBOX_BATCH&&inbox.length;i++){
+        const data=inbox.shift();
+        if(data.epoch!==inboxEpoch||data.room!==networkRoom()||app.networkPaused||!app.enabled){app.netStats.inboxDropped++;continue;}
+        try{parseChunk(data);}catch(err){app.diagnostics.sync.lastProblem='Private message error: '+String(err);}
+        if(performance.now()-started>=5)break;
+      }
+      const ms=performance.now()-started;app.netStats.packetProcessingMs+=ms;app.netStats.packetProcessingMaxMs=Math.max(app.netStats.packetProcessingMaxMs,ms);
+      scheduleInbox();
+    },INBOX_GAP);
   }
   function parseChunk(data) {
     if (!data || typeof data.Content !== 'string' || !data.Content.startsWith(MARKER)) return false;
-    const match = /^PWRD1:([\da-z]+):(\d+)\/(\d+):([\w+/=]+)$/i.exec(data.Content);
-    if (!match) return true;
+    if(app.networkPaused || !app.enabled){app.netStats.ignoredParts++;return true;}
+    app.netStats.partsReceived++;
+    const match = /^PWRD1:([\da-z]{1,64}):(\d{1,3})\/(\d{1,3}):([\w+/=]+)$/i.exec(data.Content);
+    if (!match) {app.netStats.invalidParts++;return true;}
     const sender = Number(data.Sender || data.MemberNumber);
     if (!checkNetworkRoom() || !Number.isInteger(sender) || !eligible(sender)) return true;
     const i=Number(match[2]), n=Number(match[3]);
     if (n<1 || n>128 || i<1 || i>n || match[4].length > CHUNK_SIZE) return true;
     // Never trust the sender field included in a message body; use the game packet Sender.
     const packetKey = `${sender}:${match[1]}`;
-    for (const [k,p] of app.packets) if (Date.now()-p.last > PACKET_IDLE_MS || Date.now()-p.when > PACKET_MAX_AGE_MS) app.packets.delete(k);
+    const now=Date.now();
+    const completed=completedPackets.get(packetKey);
+    if(completed!==undefined&&now-completed<PACKET_MAX_AGE_MS){app.netStats.duplicatePackets++;return true;}
+    // Only sweep incomplete assemblies on a new transaction, not every part.
+    if(!app.packets.has(packetKey))for (const [k,p] of app.packets) if (now-p.last > PACKET_IDLE_MS || now-p.when > PACKET_MAX_AGE_MS) app.packets.delete(k);
     let p=app.packets.get(packetKey);
     if (!p) {
       if (app.packets.size > 24) app.packets.delete(app.packets.keys().next().value);
       p={n,when:Date.now(),last:Date.now(),parts:new Array(n),received:0};app.packets.set(packetKey,p);
     }
     if (p.n!==n) {app.packets.delete(packetKey);return true;}
-    p.last=Date.now();if(!p.parts[i-1])p.received++;p.parts[i-1]=match[4];
+    if(now-p.when>PACKET_MAX_AGE_MS||now-p.last>PACKET_IDLE_MS){app.packets.delete(packetKey);return true;}
+    p.last=now;if(p.parts[i-1]){app.netStats.duplicateParts++;return true;}p.received++;p.parts[i-1]=match[4];
     if (p.received === n) {
       app.packets.delete(packetKey);
       try {
         const encoded=p.parts.join('');
         if (encoded.length>MAX_PACKET_BYTES*2) return true;
         const payload=JSON.parse(decodeURIComponent(escape(atob(encoded))));
+        // A replay of the same transaction must not decode, revalidate or
+        // enqueue another ACK. A genuine resync gets a fresh transaction ID.
+        completedPackets.delete(packetKey);completedPackets.set(packetKey,now);
+        if(completedPackets.size>MAX_COMPLETED_PACKETS)completedPackets.delete(completedPackets.keys().next().value);
         handleMessage(sender,payload);
-      } catch(e) {console.warn('[Paw Private Wardrobe] Ignored malformed packet:',e);}
+      } catch(e) {app.netStats.invalidParts++;app.diagnostics.sync.lastProblem='Malformed private packet ignored';}
     }
     return true;
   }
   function handleMessage(sender,payload) {
     if (!payload || payload.v!==1 || payload.from!==sender || payload.to!==member(me()) || !eligible(sender)) return;
     if (payload.type==='HELLO') {
+      app.netStats.helloReceived++;
       const prior=app.peers.get(sender);
       const session=typeof payload.session==='string'?payload.session.slice(0,64):null;
-      const changedSession=!prior || prior.session!==session || (!prior.enabled && payload.enabled!==false);
-      const changedPermissions=!!prior && !prior.accept && payload.accept!==false;
-      if(prior&&(prior.enabled!==(payload.enabled!==false)||prior.accept!==(payload.accept!==false))){
-        if(sender===app.selected){invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}
-        requestRoomRedraw();
-      }
+      const enabled=payload.enabled!==false,accept=payload.accept!==false;
+      const version=typeof payload.script==='string'?payload.script:'older beta';
+      const changedSession=!prior || prior.session!==session || (!prior.enabled && enabled);
+      const changedPermissions=!!prior && (prior.enabled!==enabled || prior.accept!==accept);
+      const revisions=Array.isArray(payload.revisions)?payload.revisions.slice(0,2):[];
+      const signature=JSON.stringify([member(me()),sender].map(id=>{const r=revisions.find(x=>Array.isArray(x)&&x[0]===id);return r?[id,Number(r[1])||0,r[2]===1?1:0]:null;}));
+      const changedRevisions=!prior || prior.revisions!==signature;
       if(changedSession||changedPermissions)for(const subject of [member(me()),sender])app.netReplays.delete(key(sender,subject));
-      app.peers.set(sender,{at:Date.now(),enabled:payload.enabled!==false,accept:payload.accept!==false,session,version:typeof payload.script==='string'?payload.script:'older beta'});
-      // Respond only to an unknown peer, avoiding HELLO loops.
-      if (app.enabled) {
-        sendHello(sender,changedSession);
-        if (payload.enabled !== false) sendSavedLooks(sender,payload.revisions);
-      }
-      if (app.panel && app.panel.style.display!=='none') renderPanel();
+      const now=Date.now(),requested=payload.request===true||(payload.request===undefined&&changedSession);
+      // Same-session repeated requests can be caused by older clients or echoes.
+      // Explicit resync remains possible after the short debounce window.
+      const reply=requested&&(changedSession||changedPermissions||now-(prior?.lastReply??-Infinity)>=3000);
+      app.peers.set(sender,{at:now,enabled,accept,session,version,revisions:signature,lastReply:reply?now:prior?.lastReply});
+      if((!prior||changedPermissions)&&sender===app.selected){const active=roomWork;invalidate();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();if(active||roomWork)requestRoomRedraw();}
+      // Explicit request/reply prevents echo loops. Legacy peers have no
+      // request flag: answer on first discovery/session change only.
+      if(reply)sendHello(sender,true,false);
+      if(enabled&&(changedSession||changedPermissions||changedRevisions||reply))sendSavedLooks(sender,revisions);
+      if(!changedSession&&!changedPermissions&&!changedRevisions)app.netStats.helloUnchanged++;
+      if((!prior||changedPermissions||prior.version!==version) && app.panel && app.panel.style.display!=='none')renderPanel();
       return;
     }
     if (payload.type==='DISABLED') {
+      const prior=app.peers.get(sender);
+      if(prior && !prior.enabled)return;
       delete app.remote[key(sender,member(me()))];
       delete app.remote[key(sender,sender)];
-      app.peers.set(sender,{at:Date.now(),enabled:false,accept:false});
+      app.peers.set(sender,{...prior,at:Date.now(),enabled:false,accept:false});
       if(sender===app.selected){refreshView();app.lastCompleteRoomFrames=new WeakMap();app.pendingRoomFrames=new WeakMap();}else updateRoomWork(); if(app.panel && app.panel.style.display!=='none')renderPanel();return;
     }
     if (payload.type==='STATE_ACK') {
@@ -1137,19 +1263,19 @@
     sync.lastReceive={from:sender,subject,ts:stamp,at:Date.now(),type:payload.type};
     const oldPeer=app.peers.get(sender)||{enabled:true,accept:true};
     app.peers.set(sender,{...oldPeer,at:Date.now()}); // Don't silently override permission settings.
-    saveSettings();updateRoomWork();pairMemo=null;framePair=undefined;
-    const updatedSubject=findChar(subject);if(updatedSubject){app.clones.delete(updatedSubject);roomJobs.delete(updatedSubject);}
-    requestRoomRedraw();
+    const wasActive=roomWork;saveSettings();updateRoomWork();pairMemo=null;framePair=undefined;
+    if(sender===app.selected){const updatedSubject=findChar(subject);if(updatedSubject){app.clones.delete(updatedSubject);roomJobs.delete(updatedSubject);if(payload.type==='RESET')app.lastCompleteRoomFrames.delete(updatedSubject);}
+      if(wasActive||roomWork)requestRoomRedraw();}
     setStatus('Private appearance received and stored; checking room renderer.');
     ack('staged'); // Transfer succeeded; a real room draw is verified separately.
-    if (app.studio?.remoteChanged) renderStudio();
+    if (app.studio?.remoteChanged&&app.studio.partner===sender&&app.studio.subject===subject) renderStudio();
     if(app.panel && app.panel.style.display!=='none')renderPanel();
   }
   function addHooks() {
     if (!globalThis.bcModSdk || typeof globalThis.bcModSdk.registerMod !== 'function') return false;
     if(app.mod || app.registrationAttempted) {app.initFatal=true;return false;}
     try {
-      const listed=typeof globalThis.bcModSdk.getMods==='function'?globalThis.bcModSdk.getMods():null;
+      const listed=typeof globalThis.bcModSdk.getModsInfo==='function'?globalThis.bcModSdk.getModsInfo():typeof globalThis.bcModSdk.getMods==='function'?globalThis.bcModSdk.getMods():null;
       if(Array.isArray(listed)&&listed.some(m=>(m?.name||m?.info?.name||m?.meta?.name)==='PawPrivateWardrobe')) {
         console.warn('[Paw Private Wardrobe] Existing ModSDK registration found. Disable the older script and refresh.');
         app.initFatal=true;return false;
@@ -1158,16 +1284,47 @@
     // Set before registerMod: even a partial startup must never register twice.
     app.registrationAttempted=true;
     try {
-      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.13'});
-      app.mod.hookFunction('ChatRoomMessage', 15, (args,next) => {
-        try { if (parseChunk(args[0])) return; } catch(err) {console.error('[Paw Private Wardrobe] Message error:',err);}
+      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.16'});
+      app.mod.hookFunction('ChatRoomMessage', 100000, (args,next) => {
+        const content=args[0]?.Content;
+        if(typeof content==='string'&&content.startsWith(MARKER)){
+          const started=performance.now();
+          try {queueIncoming(args[0]);} catch(err){app.diagnostics.sync.lastProblem='Private inbox: '+String(err);}
+          finally{const elapsed=performance.now()-started;app.netStats.receiveMs+=elapsed;app.netStats.maxReceiveMs=Math.max(app.netStats.maxReceiveMs,elapsed);}
+          return;
+        }
         return next(args);
       });
+      reconcileRenderHooks();return true;
+    } catch(err) {app.initFatal=true;app.diagnostics.lastError=String(err);console.error('[Paw Private Wardrobe] Hook registration failed (no retry)',err);return false;}
+  }
+  function registerRenderHook(name,priority,callback){
+    if(renderHooks.has(name))return;
+    const remove=app.mod.hookFunction(name,priority,callback);
+    if(typeof remove!=='function')renderHooksUnavailable=true;
+    renderHooks.set(name,typeof remove==='function'?remove:null);perf.renderHookAttaches++;
+  }
+  function detachRenderHooks(){
+    for(const [name,remove] of renderHooks){
+      if(!remove)continue; // old SDK fallback: retain one guarded hook, never duplicate
+      try{remove();renderHooks.delete(name);perf.renderHookDetaches++;}catch(err){app.diagnostics.lastError='Remove hook '+name+': '+String(err);}
+    }
+    renderHooksActive=false;app.canvasHookNames=app.canvasHookNames.filter(n=>renderHooks.has(n));app.nativeHookNames=app.nativeHookNames.filter(n=>renderHooks.has(n));
+    app.roomDrawHookAvailable=renderHooks.has('ChatRoomDrawCharacter');app.roomDrawHookSeen=false;
+  }
+  function reconcileRenderHooks(){
+    if(!app.mod)return;
+    if(!roomWork||!app.enabled||app.renderSuspended){if(renderHooksActive)detachRenderHooks();return;}
+    if(renderHooksActive||renderHookFailure)return;
+    try{installRenderHooks();renderHooksActive=true;}catch(err){renderHookFailure=true;detachRenderHooks();app.diagnostics.lastError='Private rendering hook setup: '+String(err);}
+  }
+  function installRenderHooks(){
       // BC rebuilds its public canvas for animated effects, blinks, sigils and
       // poses. Keep the PRIVATE clone stable while freeze mode is enabled.
       // The original BC refresh still runs, including room updates and native
       // item interactions. This only skips Paw's duplicate render.
-      app.mod.hookFunction('CharacterLoadCanvas', 10, (args,next) => {
+      registerRenderHook('CharacterLoadCanvas', 10, (args,next) => {
+        perf.loadHookCalls++;
         const c=args[0];
         // The display-only object already owns a rendered canvas. Native redraw
         // flags may otherwise cause BC to rebuild it on every DrawCharacter.
@@ -1186,7 +1343,7 @@
       // Scope room drawing to ChatRoomDrawCharacter when the current game build exposes it.
       // The native interaction renderer is never given a private replica on unscoped focused item draws.
       try {
-        app.mod.hookFunction('ChatRoomDrawCharacter', 10, (args,next) => {
+        registerRenderHook('ChatRoomDrawCharacter', 10, (args,next) => {
           app.roomDrawHookSeen = true;
           app.roomDrawCalls++;
           app.drawScope++;
@@ -1203,38 +1360,43 @@
       // Keep native dialog/item-zone rendering entirely separate.
       for (const name of ['DialogDraw','DialogDrawCharacter','InventoryItemDraw']) {
         try {
-          app.mod.hookFunction(name, 2, withNativeDrawScope);
-          app.nativeHookNames.push(name);
+          registerRenderHook(name, 2, withNativeDrawScope);
+          if(!app.nativeHookNames.includes(name))app.nativeHookNames.push(name);
         } catch(_) { /* Function absent in this BC build. */ }
       }
-      for (const name of ['DrawCanvas','DrawImageCanvas','DrawImageEx']) {
+      // No global draw wrappers at all in the default mode. A cheap early return
+      // inside a ModSDK wrapper still incurs dispatcher overhead for every call.
+      app.canvasFallbackInstalled=app.compatCanvasAtInit;
+      for (const name of app.compatCanvasAtInit ? ['DrawCanvas','DrawImageCanvas','DrawImageEx'] : []) {
         try {
-          app.mod.hookFunction(name, 25, (args,next)=>{
+          registerRenderHook(name, 25, (args,next)=>{
             app.canvasHookCalls++;
             let prepared;
-            try {if(roomWork&&app.enabled&&!replicaLoadDepth)prepared=candidateCanvasReplacement(args);} catch(err) {
+            try {if((app.drawScope>0||!app.roomDrawHookAvailable)&&roomWork&&app.enabled&&!app.renderSuspended&&!replicaLoadDepth)prepared=candidateCanvasReplacement(args);} catch(err) {
               app.diagnostics.lastError='Canvas fallback: '+String(err);
             }
             return next(prepared||args);
           });
-          app.canvasHookNames.push(name);
+          if(!app.canvasHookNames.includes(name))app.canvasHookNames.push(name);
         } catch(_) { /* Function absent in this BC build. */ }
       }
       // Keep other addons' original character identity and placement arguments
       // until the late draw stage. Do not call next twice if a downstream hook throws.
       try {
         if(typeof globalThis.ChatRoomRun==='function') {
-          app.mod.hookFunction('ChatRoomRun', 1000, (args,next)=>{
+          registerRenderHook('ChatRoomRun', 1000, (args,next)=>{
+            perf.frameHookCalls++;
             if(frameDepth++===0)framePair=undefined;
             try{return next(args);}finally{if(--frameDepth===0)framePair=undefined;}
           });
         }
       }catch(_){ /* room character scope still works without a frame counter */ }
-      app.mod.hookFunction('DrawCharacter', -1000, (args,next) => {
+      registerRenderHook('DrawCharacter', -1000, (args,next) => {
+        perf.drawHookCalls++;
         let prepared=args;
         try {
           const C=args[0],subjectId=member(C);
-          if(app.enabled && roomWork && !replicaLoadDepth && C && !C.__PawPrivateReplica && subjectId &&
+          if(app.enabled && !app.renderSuspended && roomWork && !replicaLoadDepth && C && !C.__PawPrivateReplica && subjectId &&
               (subjectId===member(me()) || subjectId===app.selected)){
             if(isNativeInteractionOpen()||app.nativeDrawScope>0){app.nativeDrawSkips++;}
             else {
@@ -1258,8 +1420,6 @@
         }
         return next(prepared);
       });
-      return true;
-    } catch(err) {app.initFatal=true;app.diagnostics.lastError=String(err);console.error('[Paw Private Wardrobe] Hook registration failed (no retry)',err);return false;}
   }
   // Only a focused item/slot is evidence of an active native interaction.
   // DialogCharacter by itself is NOT evidence: BC can retain it while viewing the room.
@@ -1277,7 +1437,7 @@
     finally { app.nativeDrawScope--; }
   }
   function candidateCanvasReplacement(args) {
-    if(!roomWork || !app.enabled || replicaLoadDepth || isNativeInteractionOpen())return null;
+    if(!roomWork || !app.enabled || app.renderSuspended || replicaLoadDepth || isNativeInteractionOpen())return null;
     // Most drawing helpers receive a URL, not a canvas. Reject those without
     // touching the room roster. During ChatRoomRun reuse the frame's pair.
     let possible=false;
@@ -1374,7 +1534,7 @@
       if(room && cached.pending && cached.fallback)app.pendingFrameReuses++;
       return cached.pending ? cached.fallback : (cached.clone||cached.fallback||null);
     }
-    const tuned=look.filter(r=>r.tune && hasOpacityTune(r.tune) && adjustableRecord(c,r)).slice(0,5);
+    const tuned=app.renderOpacity ? look.filter(r=>r.tune && hasOpacityTune(r.tune) && adjustableRecord(c,r)).slice(0,5) : [];
     const signature=studio?geometrySignature(c,look,tuned,fit,braChest,pose):null;
     const recipe=signature&&st?.geometryCache;
     if(recipe&&recipe.signature===signature&&recipe.character===c&&recipe.appearance===c.Appearance&&recipe.registry===getRegistry()){
@@ -1414,7 +1574,7 @@
       pending:true,clone:null,fallback,failed:false,partner:room?app.selected:0,tuned:!!tuned.length,builtAt:performance.now(),dirty:false};
     cache.set(c,record);
     const active=()=>cache.get(c)===record && (!parentActive||parentActive()) &&
-      (!room || (app.enabled && inRoom() && cache===app.clones && record.generation===app.generation && record.partner===app.selected && effectiveProfile(c)?.look===look)) &&
+      (!room || (app.enabled && !app.renderSuspended && inRoom() && cache===app.clones && record.generation===app.generation && record.partner===app.selected && effectiveProfile(c)?.look===look)) &&
       (!studio || (app.studio===st && cache===app.studioClones));
     let synchronous=true,nativeDeadline=null;
     const notify=()=>{if(onReady && !synchronous && active())onReady();};
@@ -1431,7 +1591,7 @@
         return;
       }
       try {
-        const finalClone=tuned.length ? immutablePrivateRoomClone(replica) : room?displayPrivateReplica(replica):replica;
+        const finalClone=tuned.length || (room&&app.freezePrivateAnimations) ? immutablePrivateRoomClone(replica) : room?displayPrivateReplica(replica):replica;
         record.clone=finalClone;
         record.pending=false;
         if(room) {
@@ -1606,7 +1766,7 @@
     const input=document.createElement('input');input.type='checkbox';input.checked=checked;
     input.addEventListener('change',()=>fn(input.checked));append(wrap,input,node('span',text));parent.appendChild(wrap);
   }
-  function setStatus(text) {app.status=text;const el=document.getElementById('pwr-status');if(el)el.textContent=text;}
+  function setStatus(text) {app.status=text;if(!app.panel||app.panel.style.display==='none')return;const el=document.getElementById('pwr-status');if(el&&el.textContent!==text)el.textContent=text;}
   const displayName = value => String(value||'').replace(/([a-z])([A-Z])/g,'$1 $2').replace(/[_-]+/g,' ');
   const isClothes = g => g.Category === 'Appearance' && !!g.Clothing;
   // Do not treat cosmetic appearance groups as disposable clothing just
@@ -1842,7 +2002,7 @@
     const partner=currentPartner(),pid=member(partner),peer=app.peers.get(pid);
     append(panel,node('div',peer?.enabled?('● Partner addon detected · '+(peer.version===VERSION?'Both on '+VERSION.replace('-beta','')+' · Viewing':'Partner version '+(peer.version||'unknown')+' (update both accounts)')):peer?'Partner disabled sharing':'Waiting for partner addon','pwr-badge'));
     checkbox(panel,'View private appearances (on my screen)',app.enabled,v=>{
-      app.enabled=v;saveSettings();refreshView();if(v)sendHello(pid,true);else syncSend(pid,{type:'DISABLED'});renderPanel();
+      setViewing(v);renderPanel();
     });
     checkbox(panel,'Freeze BC animation frames in my private view (faster)',app.freezePrivateAnimations,v=>{
       app.freezePrivateAnimations=v;saveSettings();refreshView();renderPanel();
@@ -1851,6 +2011,12 @@
     append(panel,button('Refresh frozen character now',()=>{
       refreshView();setStatus('Private character snapshot refreshed.');
     },'pwr-secondary'));
+    append(panel,node('h3','Performance')) ;
+    checkbox(panel,'Pause partner communication (diagnostic)',app.networkPaused,v=>setNetworkPaused(v));
+    append(panel,node('p','Pauses all Paw messages without changing saved outfits or the private view. Resume to reconnect; both clients must pause to stop both sides of traffic. Not saved across reload.','pwr-help'));
+    checkbox(panel,'Render custom item opacity (slow)',app.renderOpacity,v=>{app.renderOpacity=v;saveSettings();refreshView();if(app.studio){app.studio.geometryCache=null;app.studioClones=new WeakMap();renderStudio();}renderPanel();});
+    checkbox(panel,'Legacy canvas compatibility hooks (reload required)',app.compatCanvas,v=>{app.compatCanvas=v;saveSettings();setStatus('Reload BC to apply the canvas compatibility setting.');renderPanel();});
+    append(panel,node('p','Drawing hooks are removed when no selected private outfit is visible. Enable legacy hooks only if private outfits do not appear. Active rendering hooks: '+renderHooks.size+' · Global canvas hooks: '+app.canvasHookNames.length+'.','pwr-help'));
     checkbox(panel,'Allow partner to change my private appearance',app.allowPartnerEdits,v=>{
       app.allowPartnerEdits=v;saveSettings();refreshView();sendHello(pid,true);renderPanel();
     });
@@ -2002,9 +2168,9 @@
     const look=st.look,fit=st.fit,chest=st.braChest,pose=st.pose;
     const valid=()=>app.studio===st&&st.look===look&&st.fit===fit&&st.braChest===chest&&st.pose===pose&&!st.comparePublic;
     // Retain one late native-art retry for asynchronously loaded sprites.
-    if(!look.some(r=>hasOpacityTune(r.tune)))artworkTimers.push(setTimeout(()=>{
+    if(!app.renderOpacity||!look.some(r=>hasOpacityTune(r.tune)))artworkTimers.push(setTimeout(()=>{
       if(!valid())return;
-      const old=app.studioClones.get(c);if(old?.pending)return;
+      const old=app.studioClones.get(c);if(old?.pending||(!old?.failed&&old?.clone?.Canvas&&thumbnailCanvasReady(old.clone.Canvas)))return;
       app.studioClones.delete(c);drawStudioCanvas();
     },1100));
     artworkTimers.push(setTimeout(()=>{if(valid())drawStudioCanvas();},1800));
@@ -2313,7 +2479,8 @@
       if(!rec||!adjustableRecord(c,rec))append(controls,node('p','Select adjustable clothing or an accessory first.','pwr-note'));
       else{
         append(controls,node('strong',displayName(rec.asset)));
-        const fields=[['opacity','Opacity',0,100]];
+        if(!app.renderOpacity)append(controls,node('p','Opacity rendering is disabled in performance mode. Saved opacity is retained. Enable it in the main wardrobe menu to edit or preview it.','pwr-note'));
+        const fields=app.renderOpacity?[['opacity','Opacity',0,100]]:[];
         for(const [field,title,min,max] of fields){
           const row=node('div',undefined,'pwr-setting-row');controls.appendChild(row);
           append(row,node('label',title));
@@ -2380,7 +2547,7 @@
             if(t)item.tune=t;else delete item.tune;
           });refreshLayerRows();
         }));
-        if(st.look.some(r=>hasOpacityTune(r.tune)))append(layering,node('p','Items with custom opacity still use the experimental overlay compositor. Reset opacity to 100% for native rendering and better performance.','pwr-note'));
+        if(app.renderOpacity&&st.look.some(r=>hasOpacityTune(r.tune)))append(layering,node('p','Items with custom opacity use the experimental overlay compositor. Disable opacity rendering in the wardrobe menu for better performance.','pwr-note'));
         append(layering,button('Reset opacity (keep layers)',()=>modifyStudio(list=>{
           const item=list.find(x=>x.group===currentGroup.Name);if(!item)return;
           const old=normalizeTune(item.tune);if(!old)return;
@@ -2468,24 +2635,38 @@
   }
   function heartbeat() {
     if(!app.ready)return;
-    if(member(me())&&member(me())!==app.lastAccount){closeStudio();cancelNetwork('');loadSettings();invalidate();}
-    checkNetworkRoom();
-    for(const id of app.peers.keys())if(!eligible(id)){app.peers.delete(id);app.lastSent.delete(id);for(const subject of [member(me()),id])app.netReplays.delete(key(id,subject));}
-    // Do not deserialize the full wardrobe every heartbeat; it can undo draft UI state.
-    const ps=partners();
-    const chosen=currentPartner();pairMemo=null;
-    for(const c of ps) if(app.enabled)sendHello(member(c));
-    if(chosen && app.panel && app.panel.style.display!=='none') {
-      // Avoid forcibly re-rendering text inputs while user is editing.
-      const indicator=app.panel.querySelector('.pwr-badge');
-      if(indicator){const peer=app.peers.get(member(chosen));indicator.textContent=peer?.enabled?('Partner addon detected · '+(peer.version===VERSION?'Both on '+VERSION.replace('-beta','')+' · Viewing':'Partner '+(peer.version||'older beta')+' · update both accounts')):peer?'Partner has disabled private sharing':'Partner addon not yet detected';}
-    }
-    if(!ps.length && (app.peers.size||Object.keys(app.remote).length||app.studio)) {app.peers.clear();app.remote={};if(app.studio)closeStudio();refreshView();}
+    const started=performance.now();perf.heartbeatCalls++;
+    try{
+      if(member(me())&&member(me())!==app.lastAccount){closeStudio();cancelNetwork('');loadSettings();invalidate();}
+      checkNetworkRoom();
+      // With viewing off and the UI closed, there is no reason to call
+      // ownership methods on every occupant. On enable, discover afresh.
+      if(!app.enabled&&!app.studio&&(!app.panel||app.panel.style.display==='none'))return;
+      const ps=partners(),ids=new Set(ps.map(member));
+      for(const id of app.peers.keys())if(!ids.has(id)){
+        app.peers.delete(id);app.lastSent.delete(id);
+        for(const k of app.packets.keys())if(k.startsWith(id+':'))app.packets.delete(k);
+        for(const subject of [member(me()),id]){app.netReplays.delete(key(id,subject));delete app.remote[key(id,subject)];}
+      }
+      for(const id of app.lastSent.keys())if(!ids.has(id))app.lastSent.delete(id);
+      if(ps.length===1&&member(ps[0])!==app.selected){app.selected=member(ps[0]);pairMemo=null;}
+      const chosen=ps.find(c=>member(c)===app.selected),id=member(chosen);
+      // Only advertise to the chosen partner. Other eligible peers can initiate
+      // a handshake or be selected explicitly. Established peers are silent.
+      if(chosen&&app.enabled&&!app.networkPaused&&!app.peers.has(id))sendHello(id);
+      const wasActive=roomWork;updateRoomWork(chosen||null);if(wasActive&&!roomWork)requestRoomRedraw();
+      if(chosen&&app.panel&&app.panel.style.display!=='none'){
+        const peer=app.peers.get(id),indicator=app.panel.querySelector('.pwr-badge');
+        const badge=peer?.enabled?('Partner addon detected · '+(peer.version===VERSION?'Both on '+VERSION.replace('-beta','')+' · Viewing':'Partner '+(peer.version||'older beta')+' · update both accounts')):peer?'Partner has disabled private sharing':'Partner addon not yet detected';
+        if(indicator&&indicator.textContent!==badge)indicator.textContent=badge;
+      }
+      if(app.studio&&!ids.has(app.studio.partner))closeStudio();
+    }finally{const ms=performance.now()-started;perf.heartbeatMs+=ms;perf.heartbeatMaxMs=Math.max(perf.heartbeatMaxMs,ms);}
   }
   function init() {
     if(app.ready || app.initFatal)return;
     if(!me())return;
-    loadSettings();updateRoomWork();
+    loadSettings();app.compatCanvasAtInit=app.compatCanvas;updateRoomWork();saveSettings();
     if(!addHooks()) {app.status=app.initFatal?'Startup aborted: previous ModSDK registration or hook failure. Disable other versions and refresh.':'Waiting for BC ModSDK';return;}
     app.ready=true;app.status='Ready (beta)';installUI();heartbeat();
     document.addEventListener('keydown',event=>{
@@ -2500,14 +2681,47 @@
     // Window resize only changes CSS layout; fixed-size character pixels remain cached.
     globalThis.PawPrivateWardrobe = Object.freeze({
       version:VERSION,
-      performanceStatus(){return {version:VERSION,animatedCloneMinIntervalMs:ANIMATED_INTERVAL,roomBuildGapMs:ROOM_BUILD_GAP,pendingRoomJobs:roomJobs.size,roomWork,...perf,privateCloneBuilds:app.privateCloneBuilds,privateCloneCacheHits:app.privateCloneCacheHits,canvasHookCalls:app.canvasHookCalls,privateCanvasCalls:app.privateCanvasCalls,freezePrivateAnimations:app.freezePrivateAnimations,lastError:app.diagnostics.lastError};},
+      performanceStatus(){return {version:VERSION,animatedCloneMinIntervalMs:ANIMATED_INTERVAL,roomBuildGapMs:ROOM_BUILD_GAP,pendingRoomJobs:roomJobs.size,roomWork,renderSuspended:app.renderSuspended,renderOpacity:app.renderOpacity,compatCanvas:app.compatCanvas,registeredCanvasHooks:app.canvasHookNames.length,activeRenderHooks:renderHooks.size,renderHooksActive,renderHooksUnavailable,inboxDepth:inbox.length,networkPaused:app.networkPaused,...perf,privateCloneBuilds:app.privateCloneBuilds,privateCloneCacheHits:app.privateCloneCacheHits,canvasHookCalls:app.canvasHookCalls,privateCanvasCalls:app.privateCanvasCalls,freezePrivateAnimations:app.freezePrivateAnimations,lastError:app.diagnostics.lastError};},
       samplePerformance(seconds=10){
         const duration=Math.max(1,Math.min(60,Number(seconds)||10))*1000;
         const api=globalThis.PawPrivateWardrobe,start=api.performanceStatus(),began=performance.now();
         return new Promise(resolve=>setTimeout(()=>{const end=api.performanceStatus(),elapsed=performance.now()-began,delta={};for(const key of Object.keys(end))if(typeof end[key]==='number'&&typeof start[key]==='number')delta[key]=end[key]-start[key];
           resolve({version:VERSION,elapsedMs:Math.round(elapsed),timerDelayMs:Math.max(0,Math.round(elapsed-duration)),screen:typeof CurrentScreen!=='undefined'?CurrentScreen:'unknown',freezePrivateAnimations:app.freezePrivateAnimations,studioOpen:!!app.studio,delta,lastError:end.lastError});},duration));
       },
-      networkStatus(){return {version:VERSION,connectedToRoom:!!networkRoom(),queuedParts:queuedParts(),queuedTransfers:app.netQueue.length,sendGapMs:SEND_GAP_MS,...app.netStats,sync:cloneJson(app.diagnostics.sync),lastRenderError:app.diagnostics.lastError};},
+      async comparePerformance(seconds=8){
+        if(app.renderSuspended)throw Error('A performance comparison is already running.');
+        if(app.studio||!inRoom()||document.hidden)throw Error('Close the studio, stay in a chatroom and keep this tab visible.');
+        if(!app.enabled)throw Error('Enable private viewing before running the comparison.');
+        const duration=Math.max(3,Math.min(20,Number(seconds)||8))*1000;
+        const room=networkRoom();
+        const settle=()=>new Promise(resolve=>setTimeout(resolve,750));
+        const measure=()=>new Promise((resolve,reject)=>{
+          const before=globalThis.PawPrivateWardrobe.performanceStatus(), start=performance.now();
+          let last=start,frame=0,slow=0,intervals=[],raf=null;
+          const end=()=>{if(raf!==null)cancelAnimationFrame(raf);const elapsed=performance.now()-start;
+            if(document.hidden||networkRoom()!==room||app.studio){reject(Error('Comparison interrupted by tab, room or studio change.'));return;}
+            const after=globalThis.PawPrivateWardrobe.performanceStatus(),delta={};
+            for(const k of Object.keys(after))if(typeof before[k]==='number'&&typeof after[k]==='number')delta[k]=after[k]-before[k];
+            intervals.sort((a,b)=>a-b);resolve({fps:Math.round(frame*100000/elapsed)/100,frames:frame,slowFramesOver50ms:slow,p95FrameMs:Math.round((intervals[Math.floor((intervals.length-1)*.95)]||0)*100)/100,elapsedMs:Math.round(elapsed),delta});};
+          const tick=now=>{const dt=now-last;last=now;frame++;if(dt>50)slow++;intervals.push(dt);raf=requestAnimationFrame(tick);};
+          raf=requestAnimationFrame(tick);setTimeout(end,duration);
+        });
+        if(compareRunning)throw Error('A performance comparison is already running.');compareRunning=true;
+        try{await settle();const privateOn=await measure(),registeredCanvasHooks=app.canvasHookNames.slice();app.renderSuspended=true;updateRoomWork();clearRoomJobs();pairMemo=null;framePair=undefined;requestRoomRedraw();await settle();const privateOff=await measure();return {version:VERSION,privateOn,privateOff,registeredCanvasHooks,note:'Off suspends private rendering and detaches its removable hooks; the message hook and network remain. Compare against a fully disabled userscript separately.'};}
+        finally{app.renderSuspended=false;compareRunning=false;pairMemo=null;framePair=undefined;refreshView();}
+      },
+      setNetworkPaused,
+      setViewing(value){const enabled=setViewing(value);if(app.panel&&app.panel.style.display!=='none')renderPanel();return enabled;},
+      setRenderingSuspended(value){
+        app.renderSuspended=!!value;refreshView();return app.renderSuspended;
+      },
+      async auditIdle(seconds=15){
+        const api=globalThis.PawPrivateWardrobe,begin=api.networkStatus(),renderBegin=api.performanceStatus();
+        const sample=await api.samplePerformance(seconds),end=api.networkStatus(),networkDelta={};
+        for(const k of Object.keys(end))if(typeof end[k]==='number'&&typeof begin[k]==='number')networkDelta[k]=end[k]-begin[k];
+        return {version:VERSION,viewEnabled:app.enabled,networkPaused:app.networkPaused,renderHooksBefore:renderBegin.activeRenderHooks,renderHooksAfter:renderHooks.size,networkDelta,sample,networkEnd:end};
+      },
+      networkStatus(){return {version:VERSION,networkPaused:app.networkPaused,viewEnabled:app.enabled,knownPeers:app.peers.size,inboxDepth:inbox.length,pendingPackets:app.packets.size,activeRenderHooks:renderHooks.size,connectedToRoom:!!networkRoom(),queuedParts:queuedParts(),queuedTransfers:app.netQueue.length,sendGapMs:SEND_GAP_MS,...app.netStats,sync:cloneJson(app.diagnostics.sync),lastRenderError:app.diagnostics.lastError};},
       assetPreviewStatus(group,assetName){
         const c=app.studio?findChar(app.studio.subject):me();
         const g=groupByName(c,String(group||app.nativeGroup||''));
@@ -2579,11 +2793,15 @@
       savedOutfits(){return app.studio?savedOutfitsFor(app.studio).map(x=>({id:x.id,name:x.name,savedAt:x.savedAt})):[];},
       resetLauncher(){app.launcherPosition=null;saveSettings();applyLauncherPosition();},
       // Emergency local-only switch, never changes public appearance.
-      disable(){const partner=currentPartner();app.enabled=false;closeStudio();saveSettings();refreshView();if(partner)syncSend(member(partner),{type:'DISABLED'});if(app.panel)renderPanel();},
+      disable(){setViewing(false);if(app.panel)renderPanel();},
     });
     console.log(`[Paw Private Wardrobe] ${VERSION} initialized`);
   }
   if (globalThis.PawPrivateWardrobe) {console.warn('[Paw Private Wardrobe] Already loaded. Disable older versions of the userscript and refresh.');return;}
-  const timer=setInterval(()=>{if(!app.ready && !app.initFatal)init();else if(app.ready)heartbeat();},12000);
-  init();
+  function tick(){
+    if(app.initFatal)return;
+    try{if(app.ready)heartbeat();else init();}catch(err){app.diagnostics.lastError='Background task: '+String(err);}
+    if(!app.initFatal)setTimeout(tick,app.ready?12000:1000);
+  }
+  tick();
 })();
