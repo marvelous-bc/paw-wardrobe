@@ -1,8 +1,12 @@
 // ==UserScript==
 // @name         Paw Private Wardrobe (Two-Person)
 // @namespace    https://bondageprojects.com/
-// @version      0.3.16-beta
+// @version      0.3.17-beta
 // @description  Private outfits with pose selection, unrestricted catalog and native-style editing.
+// @match        https://*.bondageprojects.elementfx.com/dev/*
+// @match        https://*.bondageeurope.com/dev/*
+// @match        https://*.bondage-europe.com/dev/*
+// @match        https://*.bondage-asia.com/dev/*
 // @match        https://*.bondageprojects.elementfx.com/R*
 // @match        https://*.bondageprojects.com/R*
 // @match        https://*.bondage-europe.com/R*
@@ -14,7 +18,7 @@
 // ==/UserScript==
 
 /*
- * Paw Private Wardrobe, beta 0.3.16
+ * Paw Private Wardrobe, beta 0.3.17
  * Both participants install this userscript. Both must be in the same chatroom.
  * Default state is VIEWING. Editing requires deliberately opening the studio.
  * A studio draft NEVER shadows incoming saved partner looks in the chatroom.
@@ -32,7 +36,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.3.16-beta';
+  const VERSION = '0.3.17-beta';
   const MARKER = 'PWRD1:';
   const MAX_ITEMS = 240;
   const HIDE_ITEM = '@private-remove';
@@ -428,14 +432,21 @@
   function colorLayerDefinitions(asset,group,currentColor) {
     const raw=Array.isArray(asset?.Layer)?asset.Layer:[];
     const declared=Number(asset?.ColorableLayerCount);
-    const indices=raw.map(layer=>Number(layer?.ColorIndex)).filter(n=>Number.isInteger(n)&&n>=0&&n<20);
     // Never infer colorability from an uncolorable object's sprite count.
-    const count=Number.isInteger(declared)&&declared>=0
-      ?Math.min(20,Math.max(declared,declared>0&&indices.length?Math.max(...indices)+1:0))
-      :Math.min(20,Math.max(1,indices.length?Math.max(...indices)+1:0,Array.isArray(currentColor)?currentColor.length:0));
+    if(declared===0)return [];
+    const layersByIndex=[];
+    for(const layer of raw){
+      const index=Number(layer?.ColorIndex);
+      if(Number.isInteger(index)&&index>=0&&index<20){
+        (layersByIndex[index]??=[]).push(layer);
+      }
+    }
+    const defaultCount=Number.isInteger(declared)&&declared>0 ? declared :
+      Math.max(1,Array.isArray(currentColor)?currentColor.length:0);
+    const count=Math.min(20,Math.max(defaultCount,layersByIndex.length));
     const list=[];
     for(let i=0;i<count;i++){
-      const matched=raw.filter(layer=>Number(layer?.ColorIndex)===i);
+      const matched=layersByIndex[i]||[];
       const seen=new Set();const names=[];
       for(const layer of matched){
         const name=String(layer?.ColorGroup||layer?.Name||layer?.Description||'').trim();
@@ -847,10 +858,10 @@
     if (!me()) return;
     const started=performance.now(),account=member(me());
     try { const serialized=JSON.stringify({performanceDefaults14:true,compatCanvas:app.compatCanvas,renderOpacity:app.renderOpacity,enabled:app.enabled,freezePrivateAnimations:app.freezePrivateAnimations,allowPartnerEdits:app.allowPartnerEdits,selected:app.selected,profiles:app.profiles,outfits:app.outfits,favorites:app.favorites,launcherPosition:app.launcherPosition,previewModeV3:true,braAutoSmallMigrated215:true,studioLayout:app.studioLayout,background:app.background,previewSize:app.previewSize,customBackground:app.customBackground,showThumbnails:app.showThumbnails,thumbnailFocus:app.thumbnailFocus});
-      if(lastSavedAccount===account&&lastSavedText===serialized){perf.settingsSkips++;return;}
-      localStorage.setItem(configKey(),serialized);lastSavedText=serialized;lastSavedAccount=account;perf.settingsWrites++;
+      if(lastSavedAccount===account&&lastSavedText===serialized){perf.settingsSkips++;return true;}
+      localStorage.setItem(configKey(),serialized);lastSavedText=serialized;lastSavedAccount=account;perf.settingsWrites++;return true;
     }
-    catch(err) { console.warn('[Paw Private Wardrobe] Local save failed:',err); }
+    catch(err) { console.warn('[Paw Private Wardrobe] Local save failed:',err);return false; }
     finally{perf.settingsWriteMs+=performance.now()-started;}
   }
   const currentPartner = () => {
@@ -1284,7 +1295,7 @@
     // Set before registerMod: even a partial startup must never register twice.
     app.registrationAttempted=true;
     try {
-      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.16'});
+      app.mod = globalThis.bcModSdk.registerMod({name:'PawPrivateWardrobe',fullName:'Paw Private Wardrobe',version:'0.3.17'});
       app.mod.hookFunction('ChatRoomMessage', 100000, (args,next) => {
         const content=args[0]?.Content;
         if(typeof content==='string'&&content.startsWith(MARKER)){
@@ -1393,6 +1404,8 @@
       }catch(_){ /* room character scope still works without a frame counter */ }
       registerRenderHook('DrawCharacter', -1000, (args,next) => {
         perf.drawHookCalls++;
+        const destination = args[4]?.destCanvas ?? args[5];
+        if (args[4]?.drawAvatar === false || (destination && destination !== window.MainCanvas)) return next(args);
         let prepared=args;
         try {
           const C=args[0],subjectId=member(C);
@@ -1678,6 +1691,10 @@
     const originals=rawCtx.getImageData(0,0,width,height);
     const target=rawCtx.createImageData(width,height);target.data.set(originals.data);
     const layerData=rawCtx.createImageData(width,height);
+    // Each word covers one RGBA pixel. Equality works in either byte order.
+    const originalPixels=new Uint32Array(originals.data.buffer,originals.data.byteOffset,width*height);
+    const targetPixels=new Uint32Array(target.data.buffer,target.data.byteOffset,width*height);
+    const layerPixels=new Uint32Array(layerData.data.buffer,layerData.data.byteOffset,width*height);
     const overlays=[];
     const work=tuned.slice().sort((a,b)=>normalizeTune(a.tune).priority-normalizeTune(b.tune).priority);
     let nextIndex=0;
@@ -1721,18 +1738,21 @@
             if(!baseCtx){advance();return;}
             const reference=baseCtx.getImageData(0,0,width,height).data;
             const src=originals.data;
-            const px=target.data;const out=layerData.data;out.fill(0);
+            const referencePixels=new Uint32Array(reference.buffer,reference.byteOffset,width*height);
+            layerPixels.fill(0);
             perf.diffPasses++;const diffStart=performance.now();
             let minX=width,minY=height,maxX=-1,maxY=-1;
             // Diff tolerance avoids spreading negligible antialiasing noise.
-            for(let n=0;n<src.length;n+=4){
+            for(let id=0;id<originalPixels.length;id++){
+              if(originalPixels[id]===referencePixels[id])continue;
+              const n=id*4;
               const delta=Math.abs(src[n]-reference[n])+Math.abs(src[n+1]-reference[n+1])+Math.abs(src[n+2]-reference[n+2]);
               const ad=Math.abs(src[n+3]-reference[n+3]);
               if(delta<48 && ad<15)continue;
-              const id=n/4,x=id%width,y=Math.floor(id/width);
+              const x=id%width,y=Math.floor(id/width);
               if(x<minX)minX=x;if(x>maxX)maxX=x;if(y<minY)minY=y;if(y>maxY)maxY=y;
-              out[n]=src[n];out[n+1]=src[n+1];out[n+2]=src[n+2];out[n+3]=src[n+3];
-              px[n]=reference[n];px[n+1]=reference[n+1];px[n+2]=reference[n+2];px[n+3]=reference[n+3];
+              layerPixels[id]=originalPixels[id];
+              targetPixels[id]=referencePixels[id];
             }
             const diffTime=performance.now()-diffStart;perf.diffMs+=diffTime;perf.diffMaxMs=Math.max(perf.diffMaxMs,diffTime);
             if(maxX<minX||maxY<minY){advance();return;}
@@ -1939,8 +1959,14 @@
     if(st.subject===st.partner && app.peers.get(st.partner)?.accept===false){setStatus('Your partner disabled remote styling.');return;}
     const c=findChar(st.subject),look=validateLook(c,st.look);if(!look)return;
     const pid=st.partner,subject=st.subject,changed=Math.max(Date.now(),Number(app.profiles[key(pid,subject)]?.changed||0)+1);
-    app.profiles[key(pid,subject)]={look,fit:normalizeFit(st.fit),braChest:normalizeBraChest(c,st.braChest),pose:normalizePrivatePose(st.pose),changed};delete app.remote[key(pid,subject)];
-    saveSettings();refreshView();closeStudio();
+    const profileKey=key(pid,subject),previous=app.profiles[profileKey];
+    app.profiles[profileKey]={look,fit:normalizeFit(st.fit),braChest:normalizeBraChest(c,st.braChest),pose:normalizePrivatePose(st.pose),changed};
+    if(!saveSettings()){
+      if(previous===undefined)delete app.profiles[profileKey];
+      else app.profiles[profileKey]=previous;
+      st.saveFailed=true;renderStudio();return;
+    }
+    delete app.remote[profileKey];refreshView();closeStudio();
     const sent=sendState(pid,subject,look,changed,st.fit,st.braChest,st.pose);
     setStatus(sent?'Private look saved and queued for sharing; awaiting acknowledgment.':'Saved locally but partner delivery is unavailable.');
   }
@@ -2058,10 +2084,16 @@
       const data=pctx.getImageData(0,0,pw,ph).data;
       let minX=pw,minY=ph,maxX=-1,maxY=-1;
       for (let y=0;y<ph;y++) {
-        for (let x=0;x<pw;x++) {
-          if(data[(y*pw+x)*4+3]<2)continue;
-          if(x<minX)minX=x;if(x>maxX)maxX=x;
-          if(y<minY)minY=y;if(y>maxY)maxY=y;
+        const rowAlpha=y*pw*4+3;
+        let left=0;
+        while(left<pw && data[rowAlpha+left*4]<2)left++;
+        if(left===pw)continue;
+        if(left<minX)minX=left;
+        if(y<minY)minY=y;
+        maxY=y;
+        // Only pixels beyond the current right edge can widen the crop.
+        for(let right=pw-1;right>maxX;right--){
+          if(data[rowAlpha+right*4]>=2){maxX=right;break;}
         }
       }
       if(maxX>=minX && maxY>=minY){
@@ -2246,7 +2278,11 @@
     append(actionBar,button('↶',undoStudio,'pwr-history-btn'),button('↷',redoStudio,'pwr-history-btn'));
     actionBar.children[1].disabled=!st.undo?.length;
     actionBar.children[2].disabled=!st.redo?.length;
-    append(actionBar,button('✕ Discard',closeStudio,'pwr-cancel'),button(st.remoteChanged&&st.overwriteConfirmed?'Confirm overwrite ✓':'✓ Save & share',saveStudio,'pwr-accept'));
+    if(st.saveFailed){
+      const warning=node('span','Could not save to this browser. Keep the studio open to retry.');
+      warning.setAttribute('role','alert');append(actionBar,warning);
+    }
+    append(actionBar,button('✕ Discard',closeStudio,'pwr-cancel'),button(st.remoteChanged&&st.overwriteConfirmed?'Confirm overwrite ✓':st.saveFailed?'Retry save & share':'✓ Save & share',saveStudio,'pwr-accept'));
     if(st.remoteChanged) {
       const notice=node('div',undefined,'pwr-alert');
       append(notice,node('span','Your partner sent a newer outfit while you were editing. Your unsaved draft remains separate. '));
